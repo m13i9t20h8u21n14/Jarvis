@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+env/
+models/
+weights/
+datasets/indian_footpath_damage/
+datasets/rdd2022/
+datasets/sidewalk_ramp/
+datasets/stairs_steps/
+datasets/tactile_paving/
+datasets/open_drains/
+*.mp4

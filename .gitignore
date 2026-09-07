@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Temp files
+*.mp3
+*.jpg
+*.part
+
+# Heavy AI files
+*.pt
+runs/
+# Datasets & Training
+dataset/
+images/
+annotations/
+annotation/
+side_walk_cracks/
+foothpath/
+master_dataset/
+new_potholes/
+doors/
+side_walk_roboflow/
+traffic_light/
+stairs_sample_100/
+
+# Offline Models
+vosk-model-*
+*.onnx
+*.json
+
+# Databases
+hazards.db
