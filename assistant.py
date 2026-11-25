@@ -41,11 +41,20 @@ from perception.stair_detector import StairDetector
 from haptics import HapticFeedback
 
 def parse_args(argv=None):
-    """Parse CLI flags for headless vs annotated display mode."""
+    """Parse CLI flags for display mode and camera stream override."""
     parser = argparse.ArgumentParser(description="Jarvis Navigation Assistant")
     parser.add_argument("--show", action="store_true", help="Display annotated Jarvis View window")
+    parser.add_argument("--camera", type=str, default=None, help="Camera stream URL (overrides config.json camera_url)")
     args, _unknown = parser.parse_known_args(argv)
     return args
+
+
+def resolve_camera_url(args, config_data):
+    """Return CLI --camera override if supplied, otherwise config camera_url."""
+    cli_url = getattr(args, "camera", None) if args is not None else None
+    if cli_url and str(cli_url).strip():
+        return str(cli_url).strip()
+    return get_camera_url(config_data)
 
 # Dynamic navigation class mapper
 def build_nav_class_names(nav_names):
@@ -152,6 +161,7 @@ from config_manager import (
     set_active_mode,
     get_step_length,
     set_step_length,
+    get_camera_url,
 )
 
 APP_CONFIG = load_config()
@@ -235,6 +245,8 @@ def build_alert_vocabulary(config_data, class_names=None):
         "Yes, sir?",
         "Shutting down.",
         "Goodbye, sir.",
+        "Camera not available.",
+        "Retrying.",
         "Initializing protocols, sir.",
         "Please wait while I load the 3D vision systems.",
         "This may take a moment.",
@@ -343,8 +355,9 @@ class CameraFeed:
         self.frame = None
         self.frame_seq = 0
         self.last_read_seq = -1
-        self.running = True
+        self.running = bool(self.cap.isOpened())
         self.cond = threading.Condition()
+        self.thread = None
         if self.cap.isOpened():
             ret, frame = self.cap.read()
             if ret and frame is not None:
@@ -353,8 +366,8 @@ class CameraFeed:
                 self.ret = ret
                 self.frame = frame
                 self.frame_seq = 1
-        self.thread = threading.Thread(target=self._update, daemon=True)
-        self.thread.start()
+            self.thread = threading.Thread(target=self._update, daemon=True)
+            self.thread.start()
         
     def _update(self):
         while self.running:
@@ -385,11 +398,51 @@ class CameraFeed:
         self.running = False
         with self.cond:
             self.cond.notify_all()
-        self.thread.join(timeout=1.0)
+        if self.thread is not None:
+            self.thread.join(timeout=1.0)
         self.cap.release()
         
     def isOpened(self):
         return self.cap.isOpened()
+
+
+def connect_camera_with_retry(
+    camera_url,
+    width=640,
+    height=480,
+    max_wait_s=60.0,
+    retry_interval_s=5.0,
+    camera_factory=CameraFeed,
+    speak_fn=speak,
+    monotonic_fn=time.monotonic,
+    sleep_fn=time.sleep,
+):
+    """Try opening camera_url; on failure speak notice and retry every 5 s up to 60 s."""
+    start = monotonic_fn()
+    print(f"[Camera] Trying stream URL: {camera_url}")
+    cap = camera_factory(camera_url, width=width, height=height)
+    if cap.isOpened():
+        return cap
+
+    if hasattr(cap, "release"):
+        cap.release()
+    speak_fn("Camera not available. Retrying.")
+
+    while True:
+        elapsed = monotonic_fn() - start
+        remaining = max_wait_s - elapsed
+        if remaining <= 0:
+            break
+        sleep_fn(min(retry_interval_s, remaining))
+        elapsed = monotonic_fn() - start
+        print(f"[Camera] Retrying stream URL ({elapsed:.0f}s/{max_wait_s:.0f}s): {camera_url}")
+        cap = camera_factory(camera_url, width=width, height=height)
+        if cap.isOpened():
+            return cap
+        if hasattr(cap, "release"):
+            cap.release()
+
+    return None
 
 def tts_loop():
     global quit_flag, is_speaking, current_tts_priority
@@ -636,6 +689,10 @@ def main():
 
     # Pre-generate fixed alert vocabulary audio cache before starting live scan
     pregenerate_tts_cache(build_alert_vocabulary(APP_CONFIG, class_names))
+
+    # Start TTS loop thread early so camera retry & startup notices are spoken
+    tts_thread = threading.Thread(target=tts_loop, daemon=True)
+    tts_thread.start()
     
     # --- INITIALIZE ADVANCED NAVIGATION MODULES ---
     print("Starting GPS Server...")
@@ -648,18 +705,15 @@ def main():
     haptics = HapticFeedback()
     floor_tracker = FloorTracker()
     
-    cap = CameraFeed("http://172.19.69.26:8080/video", width=640, height=480)
-    if not cap.isOpened():
+    camera_url = resolve_camera_url(args, APP_CONFIG)
+    cap = connect_camera_with_retry(camera_url, width=640, height=480)
+    if cap is None:
         speak("Error, sir. I am unable to access the phone camera feed at that IP address.")
         return
 
     # Start audio listener thread
     t = threading.Thread(target=listen_loop, daemon=True)
     t.start()
-    
-    # Start TTS loop thread
-    tts_thread = threading.Thread(target=tts_loop, daemon=True)
-    tts_thread.start()
     
     cam_height = float(active_profile.get("camera_height_meters", 1.25))
     lan_ips = get_lan_ips()

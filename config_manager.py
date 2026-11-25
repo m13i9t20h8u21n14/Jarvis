@@ -52,6 +52,7 @@ DEFAULT_CONFIG = {
     "debug_stairs": False,
     "step_length_meters": 0.75,
     "dataset_root": "../jarvis_datasets",
+    "camera_url": "http://172.19.69.26:8080/video",
     "modes": DEFAULT_MODES
 }
 
@@ -159,4 +160,11 @@ def get_dataset_root(config_data=None, path=None):
         return os.path.abspath(raw)
     base_dir = os.path.dirname(os.path.abspath(__file__))
     return os.path.abspath(os.path.join(base_dir, raw))
+
+
+def get_camera_url(config_data=None, path=None):
+    """Return configured camera stream URL from config.json."""
+    if config_data is None:
+        config_data = load_config(path)
+    return str(config_data.get("camera_url") or DEFAULT_CONFIG["camera_url"]).strip()
 

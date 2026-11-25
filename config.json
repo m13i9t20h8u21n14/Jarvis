@@ -4,6 +4,7 @@
   "debug_stairs": false,
   "step_length_meters": 0.75,
   "dataset_root": "../jarvis_datasets",
+  "camera_url": "http://172.19.69.26:8080/video",
   "modes": {
     "indoor": {
       "depth_checkpoint": "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
