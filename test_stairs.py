@@ -5,7 +5,7 @@ from inference_sdk import InferenceHTTPClient, InferenceConfiguration
 # Initialize the Roboflow Client
 client = InferenceHTTPClient(
     api_url="https://serverless.roboflow.com",
-    api_key="REMOVED_KEY"
+    api_key=os.environ.get("ROBOFLOW_API_KEY", "")
 ).configure(InferenceConfiguration(
     api_key_transport="header"
 ))

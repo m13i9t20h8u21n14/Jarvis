@@ -1,0 +1,178 @@
+import os
+import sys
+import time
+import json
+import subprocess
+import shutil
+
+from gps_receiver import (
+    start_gps_server,
+    get_current_location,
+    save_latest_gps,
+    get_lan_ips,
+    get_gpslogger_url,
+    LocationResult,
+    GPS_FILENAME
+)
+
+TEST_FILE = "test_latest_gps.json"
+TEST_PORT = 8089
+
+def cleanup_test_files():
+    for f in [TEST_FILE, GPS_FILENAME]:
+        if os.path.exists(f):
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+
+def test_missing_file():
+    print("\n--- Test 1: Missing GPS file ---")
+    cleanup_test_files()
+    loc = get_current_location(filename="non_existent_file.json")
+    assert loc is None, "Missing file must return None"
+    loc_default = get_current_location(filename=GPS_FILENAME)
+    assert loc_default is None, "Missing default file must return None"
+    print("[PASS] Missing file correctly returns None.")
+
+def test_stale_fix():
+    print("\n--- Test 2: Stale fix (> 10 s) ---")
+    stale_timestamp = time.time() - 15.0  # 15 seconds ago (> 10s)
+    stale_data = {
+        "lat": 13.3210,
+        "lon": 77.1480,
+        "accuracy": 4.5,
+        "bearing": 120.0,
+        "speed": 1.1,
+        "phone_time": "2026-11-19T16:00:00Z",
+        "received_at": stale_timestamp,
+        "timestamp": stale_timestamp
+    }
+    save_latest_gps(stale_data, filename=TEST_FILE)
+
+    # get_current_location returns the fix plus its age
+    loc = get_current_location(filename=TEST_FILE)
+    assert loc is not None, "Stale fix must return a LocationResult"
+    assert loc.lat == 13.3210
+    assert loc.lon == 77.1480
+    assert loc.age >= 14.5, f"Expected age >= 14.5s, got {loc.age:.2f}s"
+    print(f"  Fix age: {loc.age:.2f}s (> 10s confirmed)")
+
+    # When max_age=10 is requested, stale fix must return None
+    loc_fresh_only = get_current_location(filename=TEST_FILE, max_age=10)
+    assert loc_fresh_only is None, "max_age=10 must filter out 15s stale fix"
+
+    # Tuple unpacking test
+    fix_dict, age = loc
+    assert isinstance(fix_dict, dict)
+    assert age == loc.age
+    print("[PASS] Stale fix (> 10s) verified: age correctly computed and filtered by max_age.")
+
+def test_curl_endpoints():
+    print("\n--- Test 3: Live server testing with curl (GET & POST) ---")
+    server = start_gps_server(port=TEST_PORT, filename=TEST_FILE, print_urls=False)
+    time.sleep(0.5)
+
+    try:
+        # A. Test curl GET with query parameters
+        print("  -> Testing curl GET (GPSLogger query parameters)...")
+        get_url = (
+            f"http://127.0.0.1:{TEST_PORT}/?"
+            "lat=13.3215&lon=77.1485&acc=3.5&bearing=90.0&speed=1.2&time=2026-11-19T16:55:00Z"
+        )
+        res = subprocess.run(["curl", "-s", get_url], capture_output=True, text=True)
+        assert res.returncode == 0, f"curl GET failed: {res.stderr}"
+        resp_json = json.loads(res.stdout)
+        assert resp_json.get("status") == "success", f"Server response not success: {resp_json}"
+
+        loc = get_current_location(filename=TEST_FILE)
+        assert loc is not None, "Fix must exist after GET"
+        assert abs(loc.lat - 13.3215) < 1e-5
+        assert abs(loc.lon - 77.1485) < 1e-5
+        assert abs(loc.accuracy - 3.5) < 1e-5
+        assert abs(loc.bearing - 90.0) < 1e-5
+        assert abs(loc.speed - 1.2) < 1e-5
+        assert loc.phone_time == "2026-11-19T16:55:00Z"
+        assert loc.age < 2.0, f"Expected fresh age < 2s, got {loc.age}"
+        print(f"  [GET PASS] lat={loc.lat}, lon={loc.lon}, acc={loc.accuracy}m, bearing={loc.bearing}, speed={loc.speed}m/s, age={loc.age:.2f}s")
+
+        # B. Test curl POST (JSON payload)
+        print("  -> Testing curl POST (JSON payload)...")
+        post_json = json.dumps({
+            "lat": 13.3220,
+            "lon": 77.1490,
+            "acc": 4.0,
+            "bearing": 180.0,
+            "speed": 0.8,
+            "time": "2026-11-19T16:55:05Z"
+        })
+        res = subprocess.run(
+            ["curl", "-s", "-X", "POST", "-H", "Content-Type: application/json", "-d", post_json, f"http://127.0.0.1:{TEST_PORT}/"],
+            capture_output=True, text=True
+        )
+        assert res.returncode == 0, f"curl POST JSON failed: {res.stderr}"
+        resp_json = json.loads(res.stdout)
+        assert resp_json.get("status") == "success"
+
+        loc = get_current_location(filename=TEST_FILE)
+        assert loc is not None
+        assert abs(loc.lat - 13.3220) < 1e-5
+        assert abs(loc.lon - 77.1490) < 1e-5
+        assert abs(loc.accuracy - 4.0) < 1e-5
+        assert abs(loc.bearing - 180.0) < 1e-5
+        assert abs(loc.speed - 0.8) < 1e-5
+        assert loc.phone_time == "2026-11-19T16:55:05Z"
+        print(f"  [POST JSON PASS] lat={loc.lat}, lon={loc.lon}, acc={loc.accuracy}m, age={loc.age:.2f}s")
+
+        # C. Test curl POST (form-urlencoded)
+        print("  -> Testing curl POST (form-urlencoded payload)...")
+        form_data = "lat=13.3230&lon=77.1500&acc=2.1&bearing=270.0&speed=1.5&time=2026-11-19T16:55:10Z"
+        res = subprocess.run(
+            ["curl", "-s", "-X", "POST", "-d", form_data, f"http://127.0.0.1:{TEST_PORT}/"],
+            capture_output=True, text=True
+        )
+        assert res.returncode == 0, f"curl POST form failed: {res.stderr}"
+        resp_json = json.loads(res.stdout)
+        assert resp_json.get("status") == "success"
+
+        loc = get_current_location(filename=TEST_FILE)
+        assert loc is not None
+        assert abs(loc.lat - 13.3230) < 1e-5
+        assert abs(loc.lon - 77.1500) < 1e-5
+        assert abs(loc.accuracy - 2.1) < 1e-5
+        assert abs(loc.bearing - 270.0) < 1e-5
+        assert abs(loc.speed - 1.5) < 1e-5
+        print(f"  [POST FORM PASS] lat={loc.lat}, lon={loc.lon}, acc={loc.accuracy}m, age={loc.age:.2f}s")
+
+        # D. Test invalid payload returns 400
+        print("  -> Testing invalid curl request (missing lon)...")
+        res = subprocess.run(
+            ["curl", "-s", f"http://127.0.0.1:{TEST_PORT}/?lat=13.3230"],
+            capture_output=True, text=True
+        )
+        resp_json = json.loads(res.stdout)
+        assert resp_json.get("status") == "error"
+        print("  [INVALID PAYLOAD PASS] Correctly rejected with status: error.")
+
+    finally:
+        server.shutdown()
+        cleanup_test_files()
+
+def test_startup_helpers():
+    print("\n--- Test 4: Startup IP & URL format helpers ---")
+    lan_ips = get_lan_ips()
+    assert len(lan_ips) > 0, "Must return at least one IP"
+    for ip in lan_ips:
+        url = get_gpslogger_url(ip, 8081)
+        assert f"http://{ip}:8081/" in url
+        assert "%LAT" in url and "%LON" in url and "%ACC" in url and "%DIR" in url and "%SPD" in url and "%TIME" in url
+        print(f"  IP: {ip} -> URL: {url}")
+    print("[PASS] Startup LAN IPs and GPSLogger URLs generated correctly.")
+
+if __name__ == "__main__":
+    print("=== RUNNING GPS RECEIVER TEST SUITE ===")
+    test_missing_file()
+    test_stale_fix()
+    test_curl_endpoints()
+    test_startup_helpers()
+    print("\n=== ALL GPS RECEIVER TESTS PASSED SUCCESSFULLY! ===")

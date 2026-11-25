@@ -1,54 +1,273 @@
 import json
+import os
+import sys
+import socket
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
 import time
 
+GPS_FILENAME = "latest_gps.json"
+
+def get_lan_ips():
+    """Returns a list of local non-loopback IPv4 addresses."""
+    ips = set()
+    try:
+        hostname = socket.gethostname()
+        for ip in socket.gethostbyname_ex(hostname)[2]:
+            if not ip.startswith("127."):
+                ips.add(ip)
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    return sorted(list(ips)) if ips else ["127.0.0.1"]
+
+def get_gpslogger_url(ip, port=8081):
+    """Returns the exact URL format to configure in GPSLogger for Android."""
+    return f"http://{ip}:{port}/?lat=%LAT&lon=%LON&acc=%ACC&bearing=%DIR&speed=%SPD&time=%TIME"
+
+class LocationResult(tuple):
+    """
+    Dual-interface location fix representation:
+    1. Tuple unpacking: fix_dict, age = get_current_location()
+    2. Attribute access: loc.lat, loc.lon, loc.accuracy, loc.bearing, loc.speed, loc.age
+    3. Dict access: loc['lat'], loc['lon'], loc['age'], loc.get('lat')
+    """
+    def __new__(cls, fix, age):
+        return super().__new__(cls, (fix, age))
+
+    @property
+    def fix(self):
+        return self[0]
+
+    @property
+    def age(self):
+        return self[1]
+
+    @property
+    def lat(self):
+        return self[0].get("lat")
+
+    @property
+    def lon(self):
+        return self[0].get("lon")
+
+    @property
+    def accuracy(self):
+        return self[0].get("accuracy")
+
+    @property
+    def bearing(self):
+        return self[0].get("bearing")
+
+    @property
+    def speed(self):
+        return self[0].get("speed")
+
+    @property
+    def phone_time(self):
+        return self[0].get("phone_time")
+
+    @property
+    def received_at(self):
+        return self[0].get("received_at")
+
+    def __getitem__(self, item):
+        if isinstance(item, str):
+            if item == "age":
+                return self[1]
+            return self[0][item]
+        return super().__getitem__(item)
+
+    def get(self, key, default=None):
+        if key == "age":
+            return self[1]
+        return self[0].get(key, default)
+
+    def __repr__(self):
+        return f"LocationResult(lat={self.lat}, lon={self.lon}, acc={self.accuracy}, age={self.age:.2f}s)"
+
+def save_latest_gps(data, filename=GPS_FILENAME):
+    """Writes GPS data atomically using a temporary file and os.replace."""
+    dir_name = os.path.dirname(os.path.abspath(filename))
+    tmp_path = os.path.join(dir_name, f".{os.path.basename(filename)}.{os.getpid()}_{time.time_ns()}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, filename)
+
+def get_current_location(filename=GPS_FILENAME, max_age=None):
+    """
+    Returns the latest fix plus its age in seconds as a LocationResult,
+    or None if no fix has arrived (or if age > max_age when specified).
+    """
+    if not os.path.exists(filename):
+        return None
+    try:
+        with open(filename, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        lat = data.get("lat")
+        lon = data.get("lon")
+        if lat is None or lon is None:
+            return None
+        received_at = data.get("received_at", data.get("timestamp", 0))
+        now = time.time()
+        age = max(0.0, now - float(received_at))
+        if max_age is not None and age > max_age:
+            return None
+        data["age"] = age
+        return LocationResult(data, age)
+    except Exception as e:
+        return None
+
+def _extract_param(params, *keys):
+    """Extracts a value from a dict (which may hold scalars or lists from parse_qs)."""
+    for k in keys:
+        if k in params:
+            val = params[k]
+            if isinstance(val, list) and len(val) > 0:
+                return val[0]
+            return val
+    return None
+
+def parse_gps_payload(raw_params):
+    """
+    Parses and standardizes GPSLogger parameters into:
+    lat, lon, accuracy, bearing, speed, phone_time, received_at, timestamp.
+    """
+    lat_val = _extract_param(raw_params, "lat", "latitude")
+    lon_val = _extract_param(raw_params, "lon", "lng", "longitude")
+
+    if lat_val is None or lon_val is None:
+        return None
+
+    try:
+        lat = float(lat_val)
+        lon = float(lon_val)
+    except (ValueError, TypeError):
+        return None
+
+    def _to_float_or_none(v):
+        if v is None:
+            return None
+        try:
+            return float(v)
+        except (ValueError, TypeError):
+            return None
+
+    acc = _to_float_or_none(_extract_param(raw_params, "acc", "accuracy", "accur"))
+    bearing = _to_float_or_none(_extract_param(raw_params, "bearing", "dir", "direction", "heading", "head"))
+    speed = _to_float_or_none(_extract_param(raw_params, "speed", "spd"))
+    phone_time = _extract_param(raw_params, "time", "timestamp", "datetime", "date")
+    if phone_time is not None:
+        phone_time = str(phone_time).strip()
+
+    received_at = time.time()
+
+    return {
+        "lat": lat,
+        "lon": lon,
+        "accuracy": acc,
+        "bearing": bearing,
+        "speed": speed,
+        "phone_time": phone_time,
+        "received_at": received_at,
+        "timestamp": received_at  # Backward compatibility with hazard_database.py
+    }
+
 class GPSHandler(BaseHTTPRequestHandler):
-    def _set_response(self):
-        self.send_response(200)
-        self.send_header('Content-type', 'application/json')
+    gps_file = GPS_FILENAME
+
+    def _send_json_response(self, status_code, data):
+        self.send_response(status_code)
+        self.send_header('Content-Type', 'application/json')
         self.end_headers()
+        self.wfile.write(json.dumps(data).encode('utf-8'))
+
+    def do_GET(self):
+        """Accepts GPSLogger query parameters via GET."""
+        parsed_url = urllib.parse.urlparse(self.path)
+        query_params = urllib.parse.parse_qs(parsed_url.query)
+        payload = parse_gps_payload(query_params)
+
+        if payload is not None:
+            save_latest_gps(payload, filename=self.gps_file)
+            print(f"[GPS Receiver] GET fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
+            self._send_json_response(200, {"status": "success", "method": "GET", "received": payload})
+        else:
+            self._send_json_response(400, {"status": "error", "message": "Missing or invalid lat/lon parameters"})
 
     def do_POST(self):
-        content_length = int(self.headers['Content-Length']) 
-        post_data = self.rfile.read(content_length)
-        
-        try:
-            data = json.loads(post_data.decode('utf-8'))
-            lat = data.get("lat")
-            lon = data.get("lon")
-            
-            if lat is not None and lon is not None:
-                with open("latest_gps.json", "w") as f:
-                    json.dump({"lat": lat, "lon": lon, "timestamp": time.time()}, f)
-                
-                print(f"[GPS Receiver] Received: {lat}, {lon}")
-                self._set_response()
-                self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
-            else:
-                self.send_response(400)
-                self.end_headers()
-        except Exception as e:
-            print(f"[GPS Receiver Error]: {e}")
-            self.send_response(500)
-            self.end_headers()
-            
-    def log_message(self, format, *args):
-        pass # Suppress default logging
+        """Accepts GPSLogger payload via POST (JSON or form-urlencoded)."""
+        content_length = int(self.headers.get('Content-Length', 0))
+        post_data = self.rfile.read(content_length) if content_length > 0 else b""
 
-def start_gps_server(port=8081):
+        raw_params = {}
+        content_type = self.headers.get('Content-Type', '').lower()
+
+        # Parse body based on content type
+        if 'application/json' in content_type or (post_data.strip().startswith(b'{') and post_data.strip().endswith(b'}')):
+            try:
+                raw_params = json.loads(post_data.decode('utf-8'))
+            except Exception:
+                raw_params = {}
+        else:
+            try:
+                raw_params = urllib.parse.parse_qs(post_data.decode('utf-8'))
+            except Exception:
+                raw_params = {}
+
+        # Also incorporate query parameters from URL if present
+        parsed_url = urllib.parse.urlparse(self.path)
+        if parsed_url.query:
+            url_params = urllib.parse.parse_qs(parsed_url.query)
+            for k, v in url_params.items():
+                if k not in raw_params:
+                    raw_params[k] = v
+
+        payload = parse_gps_payload(raw_params)
+
+        if payload is not None:
+            save_latest_gps(payload, filename=self.gps_file)
+            print(f"[GPS Receiver] POST fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
+            self._send_json_response(200, {"status": "success", "method": "POST", "received": payload})
+        else:
+            self._send_json_response(400, {"status": "error", "message": "Missing or invalid lat/lon parameters"})
+
+    def log_message(self, format, *args):
+        pass  # Suppress default server logging
+
+def start_gps_server(port=8081, filename=GPS_FILENAME, print_urls=True):
+    """Starts the GPS server in a daemon background thread."""
+    GPSHandler.gps_file = filename
     server_address = ('', port)
     httpd = HTTPServer(server_address, GPSHandler)
-    print(f"[GPS Server] Starting on port {port}...")
-    
-    # Run in a background thread if called from assistant.py
+
+    if print_urls:
+        lan_ips = get_lan_ips()
+        print("\n" + "="*60)
+        print(f"[GPS Server] Listening on port {port}")
+        print("Laptop LAN IP(s): " + ", ".join(lan_ips))
+        print("Configure GPSLogger for Android (Custom URL):")
+        for ip in lan_ips:
+            print(f"  {get_gpslogger_url(ip, port)}")
+        print("="*60 + "\n")
+
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     return httpd
 
 if __name__ == "__main__":
-    # If run standalone
-    server = start_gps_server()
+    server = start_gps_server(port=8081)
     try:
         while True:
             time.sleep(1)

@@ -1,0 +1,316 @@
+import csv
+import glob
+import math
+import os
+import random
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+
+from gps_receiver import LocationResult
+from route_optimizer import RouteOptimizer
+from turn_by_turn import (
+    NAV_LOG_HEADERS,
+    TurnByTurnNavigator,
+    classify_manoeuvre,
+    format_road_name,
+    match_destination,
+)
+
+
+def offset_lat_lon(lat, lon, north_m=0.0, east_m=0.0):
+    d_lat = north_m / 111320.0
+    d_lon = east_m / (111320.0 * math.cos(math.radians(lat)))
+    return lat + d_lat, lon + d_lon
+
+
+def make_fix(lat, lon, t_sec, speed=1.35, bearing=0.0, accuracy=4.0):
+    return LocationResult(
+        {
+            "lat": lat,
+            "lon": lon,
+            "accuracy": accuracy,
+            "bearing": bearing,
+            "speed": speed,
+            "phone_time": f"2026-11-25T18:30:{int(t_sec):05d}",
+            "received_at": 1000.0 + float(t_sec),
+        },
+        age=0.2,
+    )
+
+
+def build_recorded_track(polyline_coords, ro, step_speed=1.35, noise_m=5.0, seed=42):
+    """Sample 1 s interval GPS fixes along polyline_coords with +-noise_m jitter."""
+    rng = random.Random(seed)
+    track = []
+    t = 0.0
+    for (lat1, lon1), (lat2, lon2) in zip(polyline_coords[:-1], polyline_coords[1:]):
+        seg_m = ro.haversine(lat1, lon1, lat2, lon2)
+        if seg_m < 0.2:
+            continue
+        brg = ro.bearing(lat1, lon1, lat2, lon2)
+        n_steps = max(1, int(round(seg_m / step_speed)))
+        for s in range(n_steps):
+            frac = s / float(n_steps)
+            lat = lat1 + frac * (lat2 - lat1)
+            lon = lon1 + frac * (lon2 - lon1)
+            dn = rng.uniform(-noise_m, noise_m)
+            de = rng.uniform(-noise_m, noise_m)
+            n_lat, n_lon = offset_lat_lon(lat, lon, north_m=dn, east_m=de)
+            track.append((n_lat, n_lon, t, step_speed, brg))
+            t += 1.0
+    # Final point right at end entrance
+    end_lat, end_lon = polyline_coords[-1]
+    track.append((end_lat, end_lon, t, step_speed, 0.0))
+    return track
+
+
+def test_commands_aliases_and_disambiguation():
+    tmp_dir = tempfile.mkdtemp(prefix="nav_test_")
+    try:
+        log_path = os.path.join(tmp_dir, "nav_log.csv")
+        ro = RouteOptimizer(osm_file="siddaganga.osm")
+        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path="destinations.json", log_path=log_path)
+
+        # Ensure all 13 destinations loaded and spoken names are normalized (not raw ALL-CAPS)
+        assert len(nav.destinations) == 13
+        for d in nav.destinations:
+            assert not d["spoken_name"].isupper(), f"Unnormalized ALL-CAPS spoken_name: {d['spoken_name']}"
+
+        # Whisper-likely Kannada & alias variants
+        for q, expected_spoken in [
+            ("take me to dining hall", "Dining Hall"),
+            ("take me to dinning hall", "Dining Hall"),
+            ("take me to post office", "Post Office"),
+            ("take me to samudaya bhavan", "Samudaya Bhavana"),
+            ("take me to kalyana mandapa", "Kalyana Mantapa"),
+            ("take me to shivakumar gaddugay", "Shivakumar Swamiji Gadduge"),
+            ("take me to kalyani", "Kalyani"),
+        ]:
+            clean_q = q.replace("take me to ", "")
+            status, m = match_destination(clean_q, nav.destinations)
+            assert status == "match" and m["spoken_name"] == expected_spoken, (q, status, m)
+
+        # Ambiguous query -> asks Did you mean A or B?
+        in_loc = make_fix(13.3224522, 77.1466293, t_sec=0)
+        handled, msgs = nav.handle_command("take me to gadduge", loc=in_loc, now=0.0)
+        assert handled and msgs[0].startswith("Did you mean ") and "Gadduge" in msgs[0]
+        # Disambiguate follow-up
+        handled, msgs = nav.handle_command("shivakumar", loc=in_loc, now=1.0)
+        assert handled and msgs[0].startswith("Shivakumar Swamiji Gadduge.") and msgs[0].endswith("Starting.")
+        assert nav.active
+
+        # Repeat command
+        handled, msgs = nav.handle_command("repeat", loc=in_loc, now=2.0)
+        assert handled and msgs[0].startswith("Shivakumar Swamiji Gadduge.")
+
+        # Stop command
+        handled, msgs = nav.handle_command("stop navigation", loc=in_loc, now=3.0)
+        assert handled and msgs == ["Navigation stopped."] and not nav.active
+
+        # Unknown place
+        handled, msgs = nav.handle_command("take me to taj mahal palace", loc=in_loc, now=4.0)
+        assert handled and msgs == ["I don't know that place."]
+
+        # Where am I & list places
+        handled, msgs = nav.handle_command("where am i", loc=in_loc, now=5.0)
+        assert handled and "steps from" in msgs[0]
+        handled, msgs = nav.handle_command("list places", loc=in_loc, now=6.0)
+        assert handled and "Dining Hall" in msgs[0] and "DINING HALL" not in msgs[0]
+        print("[PASS] destinations.json matching, disambiguation, and local commands.")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_manoeuvre_classification_and_heading_and_stationary():
+    assert classify_manoeuvre(0.0) is None
+    assert classify_manoeuvre(25.0) is None
+    assert classify_manoeuvre(-29.0) is None
+    assert classify_manoeuvre(90.0) == "turn right"
+    assert classify_manoeuvre(-90.0) == "turn left"
+    assert classify_manoeuvre(165.0) == "make a U-turn"
+    assert classify_manoeuvre(-170.0) == "make a U-turn"
+    assert format_road_name("dining hall road") == "Dining Hall Road"
+    assert format_road_name("Unnamed") is None
+
+
+def test_recorded_track_main_gate_to_dining_hall_and_hazard():
+    tmp_dir = tempfile.mkdtemp(prefix="nav_track_")
+    try:
+        log_path = os.path.join(tmp_dir, "nav_log.csv")
+        # Create pre-existing log to test rotation per session
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write("old session\n")
+
+        ro = RouteOptimizer(osm_file="siddaganga.osm")
+        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path="destinations.json", log_path=log_path)
+
+        rotated_files = [p for p in glob.glob(os.path.join(tmp_dir, "nav_log_*.csv"))]
+        assert len(rotated_files) == 1, f"Expected rotated log file, got {rotated_files}"
+
+        mg_lat, mg_lon = ro.main_gate
+        start_loc = make_fix(mg_lat, mg_lon, t_sec=0, speed=1.35, bearing=86.0)
+        handled, start_msgs = nav.handle_command("take me to dining hall", loc=start_loc, now=0.0)
+        assert handled and start_msgs[0].startswith("Dining Hall.") and start_msgs[0].endswith("Starting.")
+
+        # Build recorded 1 s GPS track with +-5 m noise along Main Gate -> Dining Hall
+        poly = nav.route_details["polyline_coords"]
+        track = build_recorded_track(poly, ro, step_speed=1.35, noise_m=5.0, seed=7)
+
+        spoken_timeline = []
+        hazard_injected = False
+        stationary_tested = False
+
+        for idx, (lat, lon, t_sec, spd, brg) in enumerate(track):
+            # Keep speed <= 0.5 mid-track once to verify heading stays locked at last good heading
+            if idx == 10:
+                prev_h = nav.current_heading
+                low_spd_loc = make_fix(lat, lon, t_sec, speed=0.2, bearing=250.0)
+                nav.update(low_spd_loc, now=t_sec, hazard_active=False)
+                assert nav.current_heading == prev_h, "Heading must NOT update when speed <= 0.5 m/s"
+                continue
+
+            # Inject a mid-route hazard right before turning onto Dining Hall Road (near idx 80% of track)
+            if not hazard_injected and idx == int(len(track) * 0.80):
+                hazard_injected = True
+                h_loc = make_fix(lat, lon, t_sec, speed=spd, bearing=brg)
+                # Active hazard blocks nav speech
+                blocked = nav.update(h_loc, now=t_sec, hazard_active=True)
+                assert blocked == []
+                nav.on_hazard_spoken("Stop. Person ahead. 2 steps.", loc=h_loc)
+                spoken_timeline.append(("hazard", t_sec, "Stop. Person ahead. 2 steps."))
+                # Next tick after hazard ends repeats pending nav instruction cleanly
+                after_h = nav.update(make_fix(lat, lon, t_sec + 1.0, speed=spd, bearing=brg), now=t_sec + 1.0, hazard_active=False)
+                for ev_t, txt, _net in after_h:
+                    spoken_timeline.append((ev_t, t_sec + 1.0, txt))
+                continue
+
+            # Stationary 20 s test near idx 30%
+            if not stationary_tested and idx == int(len(track) * 0.30):
+                stationary_tested = True
+                s_loc0 = make_fix(lat, lon, t_sec, speed=0.1, bearing=brg)
+                nav.update(s_loc0, now=t_sec, hazard_active=False)
+                # Fast-forward 21s stationary
+                s_loc1 = make_fix(lat, lon, t_sec + 21.0, speed=0.1, bearing=brg)
+                rep_ev = nav.update(s_loc1, now=t_sec + 21.0, hazard_active=False)
+                assert any(txt == nav.last_instruction for _, txt, _ in rep_ev), f"Expected stationary repeat, got {rep_ev}"
+                # Move anchor back to real time before continuing
+                nav.anchor_time = t_sec
+
+            loc = make_fix(lat, lon, t_sec, speed=spd, bearing=brg)
+            events = nav.update(loc, now=t_sec, hazard_active=False)
+            for ev_t, txt, _net in events:
+                spoken_timeline.append((ev_t, t_sec, txt))
+            if not nav.active:
+                break
+
+        all_texts = [txt for _, _, txt in spoken_timeline]
+        print("\n--- Recorded Track Spoken Timeline ---")
+        for ev_t, ts, txt in spoken_timeline:
+            print(f"  t={ts:5.1f}s [{ev_t:12s}] {txt}")
+
+        assert any("Continue straight." in t and "Dining Hall" in t for t in all_texts), "Missing 40-step straight callout"
+        assert any(t.startswith("In ") and "turn right" in t for t in all_texts), "Missing 20-step advance turn callout"
+        assert any("Turn right onto Dining Hall Road now." in t for t in all_texts), "Missing road-named Turn right now"
+        assert any("You have arrived at Dining Hall." in t for t in all_texts), "Missing arrival announcement"
+        assert all("DINING HALL" not in t for t in all_texts), "Raw ALL-CAPS OSM name leaked into speech!"
+
+        # Check hazard precedence & repeat
+        haz_idx = next(i for i, (ev_t, _, _) in enumerate(spoken_timeline) if ev_t == "hazard")
+        assert spoken_timeline[haz_idx + 1][0] == "instruction", "Expected repeated pending instruction right after hazard!"
+
+        # Verify nav_log.csv contents
+        with open(log_path, "r", encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+        assert rows[0] == NAV_LOG_HEADERS
+        logged_types = {r[5] for r in rows[1:]}
+        assert {"command", "instruction", "hazard", "arrival"}.issubset(logged_types), logged_types
+        print("[PASS] Main Gate -> Dining Hall noisy track, hazard preemption, heading & log rotation.")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_off_route_recalculation():
+    tmp_dir = tempfile.mkdtemp(prefix="nav_offroute_")
+    try:
+        log_path = os.path.join(tmp_dir, "nav_log.csv")
+        ro = RouteOptimizer(osm_file="siddaganga.osm")
+        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path="destinations.json", log_path=log_path)
+
+        mg_lat, mg_lon = ro.main_gate
+        nav.handle_command("take me to dining hall", loc=make_fix(mg_lat, mg_lon, 0), now=0.0)
+        assert nav.active
+
+        # Deviate 35m south of the Main Gate road (still inside campus, > 15m from route)
+        d_lat, d_lon = offset_lat_lon(mg_lat, mg_lon, north_m=-35.0, east_m=60.0)
+        assert nav.update(make_fix(d_lat, d_lon, 1), now=1.0) == []
+        assert nav.off_route_streak == 1
+        assert nav.update(make_fix(d_lat, d_lon, 2), now=2.0) == []
+        assert nav.off_route_streak == 2
+        ev3 = nav.update(make_fix(d_lat, d_lon, 3), now=3.0)
+        assert ev3 == [("recalculating", "Recalculating.", True)], f"Expected Recalculating on 3rd off-route fix, got {ev3}"
+        assert nav.off_route_streak == 0 and nav.active
+
+        with open(log_path, "r", encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+        assert any(r[5] == "recalculating" and r[6] == "Recalculating." for r in rows[1:])
+        print("[PASS] Off-route (>15m for 3 consecutive fixes) triggers Recalculating & re-route.")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_water_tank_kalyani_stops_at_road_no_open_ground_leg():
+    tmp_dir = tempfile.mkdtemp(prefix="nav_kalyani_")
+    try:
+        log_path = os.path.join(tmp_dir, "nav_log.csv")
+        ro = RouteOptimizer(osm_file="siddaganga.osm")
+        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path="destinations.json", log_path=log_path)
+
+        kalyani_dest = next(d for d in nav.destinations if d["osm_name"] == "KALYANI")
+        assert kalyani_dest["is_water"] is True
+        # Target must lie directly on the road network (0.0 m snap distance), not inside the pond
+        snap = ro._snap_to_nearest_edge(kalyani_dest["lat"], kalyani_dest["lon"])
+        assert snap["dist_m"] < 0.1, f"Kalyani target must sit on road network, got {snap['dist_m']:.2f}m away"
+
+        # Route details from Main Gate -> Kalyani must have 0.0 m last leg and no open-ground entrance instruction
+        mg_lat, mg_lon = ro.main_gate
+        details = ro.calculate_route_details(mg_lat, mg_lon, "KALYANI", step_length=0.75, spoken_name="Kalyani")
+        assert details["last_leg_m"] == 0.0
+        assert details["last_leg_instruction"] is None
+        assert details["target_lat"] == details["network_end_lat"]
+        assert details["target_lon"] == details["network_end_lon"]
+        assert all("entrance" not in inst.lower() for inst in details["instructions"])
+
+        # Recorded track from Main Gate -> Kalyani ends safely at road edge with water caution
+        start_loc = make_fix(mg_lat, mg_lon, t_sec=0, speed=1.35, bearing=86.0)
+        handled, msgs = nav.handle_command("take me to kalyani", loc=start_loc, now=0.0)
+        assert handled and msgs[0].startswith("Kalyani.") and msgs[0].endswith("Starting.")
+
+        track = build_recorded_track(nav.route_details["polyline_coords"], ro, step_speed=1.35, noise_m=3.0, seed=11)
+        spoken = []
+        for lat, lon, t_sec, spd, brg in track:
+            events = nav.update(make_fix(lat, lon, t_sec, speed=spd, bearing=brg), now=t_sec, hazard_active=False)
+            for ev_t, txt, _ in events:
+                spoken.append((ev_t, txt))
+            if not nav.active:
+                break
+
+        texts = [t for _, t in spoken]
+        assert not nav.active, "Navigation must end upon reaching Kalyani road point"
+        assert all("entrance" not in t.lower() for t in texts), f"Unexpected open-ground leg: {texts}"
+        assert all("You have arrived" not in t for t in texts), f"Should use water warning instead of 'You have arrived': {texts}"
+        assert spoken[-1] == ("arrival", "You are near Kalyani. Caution: water tank ahead. Stop here."), spoken[-1]
+        print("[PASS] Kalyani (natural=water): stops on road network with water tank caution, no open-ground leg.")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    test_commands_aliases_and_disambiguation()
+    test_manoeuvre_classification_and_heading_and_stationary()
+    test_recorded_track_main_gate_to_dining_hall_and_hazard()
+    test_off_route_recalculation()
+    test_water_tank_kalyani_stops_at_road_no_open_ground_leg()
+    print("\nALL TURN-BY-TURN NAVIGATION TESTS PASSED!")
