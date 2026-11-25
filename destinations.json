@@ -1,0 +1,173 @@
+{
+  "destinations": [
+    {
+      "osm_name": "CITY CENTRAL LIBRARY",
+      "spoken_name": "City Central Library",
+      "type": "building",
+      "aliases": [
+        "library",
+        "central library",
+        "city library",
+        "city central library",
+        "reading room"
+      ]
+    },
+    {
+      "osm_name": "DINING HALL",
+      "spoken_name": "Dining Hall",
+      "type": "building",
+      "aliases": [
+        "dining hall",
+        "dining",
+        "mess",
+        "canteen",
+        "prasada",
+        "bhojana shala"
+      ]
+    },
+    {
+      "osm_name": "SHIVAKUMAR SWAMIJI GADDUGE",
+      "spoken_name": "Shivakumar Swamiji Gadduge",
+      "type": "building",
+      "aliases": [
+        "shivakumar swamiji gadduge",
+        "shivakumara swamiji gadduge",
+        "shivakumar gadduge",
+        "swamiji gadduge",
+        "main gadduge",
+        "gadduge",
+        "gaddige",
+        "gaddugay",
+        "shivakumar swamiji gaddige",
+        "shivakumar swamiji gaddugay",
+        "samadhi"
+      ]
+    },
+    {
+      "osm_name": "BLIND SCHOOL",
+      "spoken_name": "Blind School",
+      "type": "building",
+      "aliases": [
+        "blind school",
+        "school for the blind",
+        "visual school"
+      ]
+    },
+    {
+      "osm_name": "Shri Atavi Shivayogi Gadduge",
+      "spoken_name": "Shri Atavi Shivayogi Gadduge",
+      "type": "building",
+      "aliases": [
+        "atavi shivayogi gadduge",
+        "atavi gadduge",
+        "shri atavi gadduge",
+        "shri atavi shivayogi gadduge",
+        "atavi gaddige",
+        "atavi gaddugay",
+        "atavi shivayogi gaddige",
+        "atavi shivayogi gaddugay",
+        "gadduge",
+        "gaddige",
+        "gaddugay"
+      ]
+    },
+    {
+      "osm_name": "Shri Siddalingeshwara Residential High School",
+      "spoken_name": "High School",
+      "type": "building",
+      "aliases": [
+        "high school",
+        "residential high school",
+        "siddalingeshwara high school",
+        "shri siddalingeshwara high school",
+        "shri siddalingeshwara residential high school"
+      ]
+    },
+    {
+      "osm_name": "INDIAN POST OFFICE",
+      "spoken_name": "Post Office",
+      "type": "building",
+      "aliases": [
+        "post office",
+        "indian post office",
+        "india post",
+        "mail office"
+      ]
+    },
+    {
+      "osm_name": "Sri Uddaneshwara Samudaya Bhavana",
+      "spoken_name": "Samudaya Bhavana",
+      "type": "building",
+      "aliases": [
+        "samudaya bhavana",
+        "samudaya bhavan",
+        "uddaneshwara bhavana",
+        "uddaneshwara bhavan",
+        "sri uddaneshwara samudaya bhavana",
+        "uddaneshwara samudaya bhavan",
+        "bhavana",
+        "bhavan"
+      ]
+    },
+    {
+      "osm_name": "Gosala Siddeshwara(mutt) Guest House",
+      "spoken_name": "Guest House",
+      "type": "building",
+      "aliases": [
+        "guest house",
+        "gosala guest house",
+        "mutt guest house",
+        "gosala siddeshwara guest house",
+        "yatri nivas"
+      ]
+    },
+    {
+      "osm_name": "Siddaganga kalyana mantapa",
+      "spoken_name": "Kalyana Mantapa",
+      "type": "building",
+      "aliases": [
+        "kalyana mantapa",
+        "kalyana mandapa",
+        "siddaganga kalyana mantapa",
+        "siddaganga kalyana mandapa",
+        "mantapa",
+        "mandapa",
+        "kalyana hall",
+        "marriage hall"
+      ]
+    },
+    {
+      "osm_name": "Exhibition center",
+      "spoken_name": "Exhibition Center",
+      "type": "building",
+      "aliases": [
+        "exhibition center",
+        "exhibition centre",
+        "exhibition",
+        "museum"
+      ]
+    },
+    {
+      "osm_name": "Rice mill",
+      "spoken_name": "Rice Mill",
+      "type": "building",
+      "aliases": [
+        "rice mill",
+        "mill"
+      ]
+    },
+    {
+      "osm_name": "KALYANI",
+      "spoken_name": "Kalyani",
+      "type": "landmark",
+      "natural": "water",
+      "aliases": [
+        "kalyani",
+        "kalyani pond",
+        "pond",
+        "pushkarini",
+        "temple tank"
+      ]
+    }
+  ]
+}

@@ -51,6 +51,7 @@ DEFAULT_CONFIG = {
     "debug_depth": False,
     "debug_stairs": False,
     "step_length_meters": 0.75,
+    "dataset_root": "../jarvis_datasets",
     "modes": DEFAULT_MODES
 }
 
@@ -147,4 +148,15 @@ def set_step_length(step_length_meters, path=None):
         cfg["steps"]["step_length_meters"] = step_length_meters
     save_config(cfg, path)
     return cfg
+
+
+def get_dataset_root(config_data=None, path=None):
+    """Return resolved path to external training datasets folder."""
+    if config_data is None:
+        config_data = load_config(path)
+    raw = str(config_data.get("dataset_root") or "../jarvis_datasets")
+    if os.path.isabs(raw):
+        return os.path.abspath(raw)
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.abspath(os.path.join(base_dir, raw))
 

@@ -1,6 +1,16 @@
 import os
 import shutil
+import sys
+from pathlib import Path
 import yaml
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from config_manager import get_dataset_root
+
+DATASET_ROOT = Path(get_dataset_root())
 
 DATASETS = {
     'new_potholes': {'offset': 0},         # 0
@@ -20,7 +30,7 @@ MASTER_CLASSES = [
     'traffic_light_yellow' # 7
 ]
 
-MASTER_DIR = 'master_dataset'
+MASTER_DIR = str(DATASET_ROOT / 'master_dataset')
 SPLITS = ['train', 'valid', 'test']
 
 def setup_master_dirs():
@@ -36,15 +46,16 @@ def process_dataset(ds_name, ds_info):
     offset = ds_info['offset']
     print(f"Processing {ds_name} with offset {offset}...")
     
+    ds_root = DATASET_ROOT / ds_name
     for split in SPLITS:
-        images_dir = os.path.join(ds_name, split, 'images')
-        labels_dir = os.path.join(ds_name, split, 'labels')
+        images_dir = os.path.join(ds_root, split, 'images')
+        labels_dir = os.path.join(ds_root, split, 'labels')
         
         # Check if valid split is named 'val' instead of 'valid'
         if not os.path.exists(images_dir) or not os.path.exists(labels_dir):
             if split == 'valid':
-                images_dir = os.path.join(ds_name, 'val', 'images')
-                labels_dir = os.path.join(ds_name, 'val', 'labels')
+                images_dir = os.path.join(ds_root, 'val', 'images')
+                labels_dir = os.path.join(ds_root, 'val', 'labels')
                 
         if not os.path.exists(images_dir):
             print(f"  Split '{split}' not found in {ds_name}, skipping.")
@@ -105,9 +116,9 @@ def create_yaml():
 if __name__ == '__main__':
     setup_master_dirs()
     for ds_name, ds_info in DATASETS.items():
-        if os.path.exists(ds_name):
+        if (DATASET_ROOT / ds_name).exists():
             process_dataset(ds_name, ds_info)
         else:
-            print(f"Warning: Dataset folder '{ds_name}' not found!")
+            print(f"Warning: Dataset folder '{DATASET_ROOT / ds_name}' not found!")
     create_yaml()
     print("Done! Your master_dataset is ready for YOLO training.")

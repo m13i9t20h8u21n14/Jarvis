@@ -54,7 +54,7 @@ class RouteOptimizer:
         self,
         hazard_db: HazardDatabase = None,
         osm_file: str = "siddaganga.osm",
-        risk_csv: str = "tumakuru_road_risk_scores_named.csv",
+        risk_csv: str = None,
     ):
         self.hazard_db = hazard_db
         self.osm_file = osm_file

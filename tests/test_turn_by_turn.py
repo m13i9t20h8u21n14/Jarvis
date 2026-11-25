@@ -6,8 +6,11 @@ import random
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 
-sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from gps_receiver import LocationResult
 from route_optimizer import RouteOptimizer
@@ -71,8 +74,8 @@ def test_commands_aliases_and_disambiguation():
     tmp_dir = tempfile.mkdtemp(prefix="nav_test_")
     try:
         log_path = os.path.join(tmp_dir, "nav_log.csv")
-        ro = RouteOptimizer(osm_file="siddaganga.osm")
-        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path="destinations.json", log_path=log_path)
+        ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path=str(PROJECT_ROOT / "destinations.json"), log_path=log_path)
 
         # Ensure all 13 destinations loaded and spoken names are normalized (not raw ALL-CAPS)
         assert len(nav.destinations) == 13
@@ -144,8 +147,8 @@ def test_recorded_track_main_gate_to_dining_hall_and_hazard():
         with open(log_path, "w", encoding="utf-8") as f:
             f.write("old session\n")
 
-        ro = RouteOptimizer(osm_file="siddaganga.osm")
-        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path="destinations.json", log_path=log_path)
+        ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path=str(PROJECT_ROOT / "destinations.json"), log_path=log_path)
 
         rotated_files = [p for p in glob.glob(os.path.join(tmp_dir, "nav_log_*.csv"))]
         assert len(rotated_files) == 1, f"Expected rotated log file, got {rotated_files}"
@@ -236,8 +239,8 @@ def test_off_route_recalculation():
     tmp_dir = tempfile.mkdtemp(prefix="nav_offroute_")
     try:
         log_path = os.path.join(tmp_dir, "nav_log.csv")
-        ro = RouteOptimizer(osm_file="siddaganga.osm")
-        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path="destinations.json", log_path=log_path)
+        ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path=str(PROJECT_ROOT / "destinations.json"), log_path=log_path)
 
         mg_lat, mg_lon = ro.main_gate
         nav.handle_command("take me to dining hall", loc=make_fix(mg_lat, mg_lon, 0), now=0.0)
@@ -265,8 +268,8 @@ def test_water_tank_kalyani_stops_at_road_no_open_ground_leg():
     tmp_dir = tempfile.mkdtemp(prefix="nav_kalyani_")
     try:
         log_path = os.path.join(tmp_dir, "nav_log.csv")
-        ro = RouteOptimizer(osm_file="siddaganga.osm")
-        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path="destinations.json", log_path=log_path)
+        ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+        nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path=str(PROJECT_ROOT / "destinations.json"), log_path=log_path)
 
         kalyani_dest = next(d for d in nav.destinations if d["osm_name"] == "KALYANI")
         assert kalyani_dest["is_water"] is True

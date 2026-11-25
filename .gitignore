@@ -1,9 +1,15 @@
 # Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
-# Temp files
+# Temp & Runtime files
 *.mp3
+temp_voice_*.mp3
+tts_cache/
+nav_log*.csv
+latest_gps.json
+*.tmp
 *.jpg
 *.part
 
@@ -28,6 +34,8 @@ stairs_sample_100/
 vosk-model-*
 *.onnx
 *.json
+!config.json
+!destinations.json
 
 # Databases
 hazards.db

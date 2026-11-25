@@ -3,9 +3,13 @@ import numpy as np
 import math
 import sys
 import os
+from pathlib import Path
 
-# Link Vision module
-sys.path.append(os.path.join(os.path.dirname(__file__), 'Vision'))
+# Link project root & Vision module
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.append(str(PROJECT_ROOT / "Vision"))
 from perception.distance_engine import DistanceEngine
 from perception.free_space_engine import FreeSpaceEngine
 

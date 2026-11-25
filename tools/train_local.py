@@ -1,9 +1,19 @@
 import os
+import sys
 import xml.etree.ElementTree as ET
 import json
 import shutil
 import random
+from pathlib import Path
 from ultralytics import YOLO
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from config_manager import get_dataset_root
+
+DATASET_ROOT = Path(get_dataset_root())
 
 def convert_voc_bbox(size, box):
     dw = 1. / size[0]
@@ -29,8 +39,8 @@ def prep_combined_dataset():
     
     # ---------------- 1. Potholes (VOC) ----------------
     print("Processing Potholes...")
-    p_img_dir = "images"
-    p_ann_dir = "annotations"
+    p_img_dir = str(DATASET_ROOT / "images")
+    p_ann_dir = str(DATASET_ROOT / "annotations")
     if os.path.exists(p_ann_dir) and os.path.exists(p_img_dir):
         for xml_file in os.listdir(p_ann_dir):
             if not xml_file.endswith('.xml'): continue
@@ -55,8 +65,8 @@ def prep_combined_dataset():
 
     # ---------------- 2. Stairs (VOC) ----------------
     print("Processing Stairs...")
-    s_img_dir = os.path.join("stairs_sample_100", "stairs_sample_100")
-    s_ann_dir = os.path.join("annotation", "stairs annoted")
+    s_img_dir = str(DATASET_ROOT / "stairs_sample_100" / "stairs_sample_100")
+    s_ann_dir = str(DATASET_ROOT / "annotation" / "stairs annoted")
     if os.path.exists(s_ann_dir) and os.path.exists(s_img_dir):
         for xml_file in os.listdir(s_ann_dir):
             if not xml_file.endswith('.xml'): continue
@@ -81,8 +91,8 @@ def prep_combined_dataset():
 
     # ---------------- 3. Footpath (VOC) ----------------
     print("Processing Footpaths...")
-    f_img_dir = os.path.join("foothpath", "footpath_images")
-    f_ann_dir = os.path.join("foothpath", "footpath_annotation", "footpath_annotation")
+    f_img_dir = str(DATASET_ROOT / "foothpath" / "footpath_images")
+    f_ann_dir = str(DATASET_ROOT / "foothpath" / "footpath_annotation" / "footpath_annotation")
     if os.path.exists(f_ann_dir) and os.path.exists(f_img_dir):
         for xml_file in os.listdir(f_ann_dir):
             if not xml_file.endswith('.xml'): continue
@@ -107,7 +117,7 @@ def prep_combined_dataset():
 
     # ---------------- 4. Sidewalk Cracks (COCO JSON) ----------------
     print("Processing Sidewalk Cracks...")
-    c_dir = os.path.join("side_walk_cracks", "valid")
+    c_dir = str(DATASET_ROOT / "side_walk_cracks" / "valid")
     json_path = os.path.join(c_dir, "_annotations.coco.json")
     if os.path.exists(json_path):
         try:
@@ -142,13 +152,14 @@ def prep_combined_dataset():
     # ---------------- Build Final YOLO Dataset ----------------
     print(f"Total images to process: {len(dataset_records)}")
     
-    if os.path.exists("dataset"):
-        shutil.rmtree("dataset")
+    out_dataset_dir = DATASET_ROOT / "dataset"
+    if out_dataset_dir.exists():
+        shutil.rmtree(out_dataset_dir)
         
-    os.makedirs("dataset/train/images", exist_ok=True)
-    os.makedirs("dataset/train/labels", exist_ok=True)
-    os.makedirs("dataset/val/images", exist_ok=True)
-    os.makedirs("dataset/val/labels", exist_ok=True)
+    os.makedirs(out_dataset_dir / "train" / "images", exist_ok=True)
+    os.makedirs(out_dataset_dir / "train" / "labels", exist_ok=True)
+    os.makedirs(out_dataset_dir / "val" / "images", exist_ok=True)
+    os.makedirs(out_dataset_dir / "val" / "labels", exist_ok=True)
     
     random.shuffle(dataset_records)
     split_index = int(0.8 * len(dataset_records))
@@ -159,11 +170,11 @@ def prep_combined_dataset():
         for img_path, labels in records:
             img_filename = os.path.basename(img_path)
             unique_img_name = f"{split_name}_{random.randint(1000, 99999)}_{img_filename}"
-            dst_img = os.path.join("dataset", split_name, "images", unique_img_name)
+            dst_img = str(out_dataset_dir / split_name / "images" / unique_img_name)
             shutil.copy(img_path, dst_img)
             
             txt_filename = unique_img_name.rsplit('.', 1)[0] + '.txt'
-            out_txt_path = os.path.join("dataset", split_name, "labels", txt_filename)
+            out_txt_path = str(out_dataset_dir / split_name / "labels" / txt_filename)
             
             with open(out_txt_path, 'w') as out_file:
                 for lbl in labels:
@@ -172,7 +183,7 @@ def prep_combined_dataset():
     write_split(train_records, 'train')
     write_split(val_records, 'val')
     
-    with open("dataset/data.yaml", "w") as f:
+    with open(out_dataset_dir / "data.yaml", "w") as f:
         f.write("train: train/images\n")
         f.write("val: val/images\n")
         f.write("nc: 4\n")
@@ -184,8 +195,8 @@ def main():
     prep_combined_dataset()
         
     print("\nStarting YOLO training for ALL 4 CLASSES...")
-    model = YOLO('yolov8n.pt')
-    results = model.train(data='dataset/data.yaml', epochs=100, imgsz=640)
+    model = YOLO(str(PROJECT_ROOT / 'yolov8n.pt'))
+    results = model.train(data=str(DATASET_ROOT / 'dataset' / 'data.yaml'), epochs=100, imgsz=640)
     
     print("\n================================================")
     print("Unified Training complete!")

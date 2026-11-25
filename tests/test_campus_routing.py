@@ -2,9 +2,12 @@ import math
 import os
 import sys
 import tempfile
+from pathlib import Path
 
-sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "Vision")))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.append(str(PROJECT_ROOT / "Vision"))
 
 from config_manager import load_config, save_config, get_step_length, set_step_length
 from gps_receiver import LocationResult
@@ -35,7 +38,7 @@ def make_fix(lat, lon, age=0.5, accuracy=5.0, seq=1):
 
 
 def test_graph_buildings_and_main_gate_routes():
-    ro = RouteOptimizer(osm_file="siddaganga.osm")
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
     stats = ro.graph_stats
     print("\n--- Walk Graph Stats (clipped +5m, no primary) ---")
     print(stats)
@@ -82,7 +85,7 @@ def test_graph_buildings_and_main_gate_routes():
 
 
 def test_geofence_outside_and_inside():
-    ro = RouteOptimizer(osm_file="siddaganga.osm")
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
 
     # Outside boundary (e.g. Tumkur Railway Station / well outside campus)
     out_loc = make_fix(13.3323, 77.1084, age=1.0, accuracy=5.0, seq=1)
@@ -101,7 +104,7 @@ def test_geofence_outside_and_inside():
 
 
 def test_gate_jitter_no_flapping():
-    ro = RouteOptimizer(osm_file="siddaganga.osm")
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
     # Pick a point right inside the -10m start boundary near the north edge and jitter +-8m N/S
     in_loc = make_fix(13.3212, 77.1482, age=1.0, accuracy=5.0, seq=1)
     res = ro.start_campus_navigation(in_loc, "Dining Hall")
@@ -118,7 +121,7 @@ def test_gate_jitter_no_flapping():
 
 
 def test_walking_out_mid_route_stops_after_3_fixes():
-    ro = RouteOptimizer(osm_file="siddaganga.osm")
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
     in_loc = make_fix(13.3212, 77.1482, age=1.0, accuracy=5.0, seq=1)
     res = ro.start_campus_navigation(in_loc, "Library")
     assert isinstance(res, list) and ro.nav_active
@@ -144,7 +147,7 @@ def test_walking_out_mid_route_stops_after_3_fixes():
 
 
 def test_stale_and_inaccurate_fixes():
-    ro = RouteOptimizer(osm_file="siddaganga.osm")
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
     # Missing fix
     assert ro.start_campus_navigation(None, "Dining Hall") == "Waiting for location."
     # Stale fix (> 10 s)

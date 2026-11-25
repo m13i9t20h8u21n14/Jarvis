@@ -1,0 +1,51 @@
+{
+  "current_mode": "outdoor",
+  "debug_depth": false,
+  "debug_stairs": false,
+  "step_length_meters": 0.75,
+  "dataset_root": "../jarvis_datasets",
+  "modes": {
+    "indoor": {
+      "depth_checkpoint": "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
+      "depth_scale": 1.0,
+      "warning_distance_steps": 4,
+      "clear_corridor_distance_meters": 3.0,
+      "wall_distance_meters": 2.5,
+      "stair_threshold_down_meters": 0.15,
+      "stair_threshold_up_meters": 0.12,
+      "stair_max_range_meters": 3.5,
+      "camera_height_meters": 1.25,
+      "valid_nav_classes": [
+        "person",
+        "bicycle",
+        "fire hydrant",
+        "bench",
+        "dog",
+        "cat"
+      ]
+    },
+    "outdoor": {
+      "depth_checkpoint": "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf",
+      "depth_scale": 1.0,
+      "warning_distance_steps": 5,
+      "clear_corridor_distance_meters": 5.0,
+      "wall_distance_meters": 4.0,
+      "stair_threshold_down_meters": 0.18,
+      "stair_threshold_up_meters": 0.15,
+      "stair_max_range_meters": 4.0,
+      "camera_height_meters": 1.25,
+      "valid_nav_classes": [
+        "car",
+        "person",
+        "bicycle",
+        "motorcycle",
+        "bus",
+        "truck",
+        "fire hydrant",
+        "bench",
+        "dog",
+        "cat"
+      ]
+    }
+  }
+}

@@ -1,10 +1,13 @@
 import numpy as np
 import os
 import sys
+from pathlib import Path
 
-# Link Vision perception
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "Vision")))
-sys.path.append(os.path.abspath(os.path.dirname(__file__)))
+# Link project root & Vision perception
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.append(str(PROJECT_ROOT / "Vision"))
 
 from perception.stair_detector import StairDetector
 from perception.distance_engine import DistanceEngine

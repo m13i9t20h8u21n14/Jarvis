@@ -161,7 +161,14 @@ print("30-frame comparative test PASSED: New logic eliminated all false dismissa
 
 print("\n--- TEST (f): CUDA Tensor Box Unpacking & Python Float Enforcement ---")
 import os
+import sys
 import tempfile
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 os.environ.setdefault("YOLO_CONFIG_DIR", tempfile.gettempdir())
 import torch
 from assistant import unpack_yolo_box, compute_camera_motion, update_object_history

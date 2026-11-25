@@ -4,11 +4,17 @@ import sys
 import time
 import glob
 import numpy as np
+from pathlib import Path
 from collections import deque
 from ultralytics import YOLO
 
-# Link Vision perception
-sys.path.append(os.path.join(os.path.dirname(__file__), 'Vision'))
+# Link project root & Vision perception
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.append(str(PROJECT_ROOT / 'Vision'))
+
+from config_manager import get_dataset_root
 from perception.depth import DepthEstimator
 from perception.distance_engine import DistanceEngine
 from perception.free_space_engine import FreeSpaceEngine
@@ -36,8 +42,8 @@ def run_benchmark():
         print(f"  Reserved:      {reserved_mb:.2f} MB")
         print(f"  Max Allocated: {max_allocated_mb:.2f} MB\n")
 
-    yolo_model = YOLO('yolov8n.pt')
-    nav_model = YOLO('runs/detect/train-6/weights/best.pt')
+    yolo_model = YOLO(str(PROJECT_ROOT / 'yolov8n.pt'))
+    nav_model = YOLO(str(PROJECT_ROOT / 'runs/detect/train-6/weights/best.pt'))
     class_names = {
         0: 'pothole', 1: 'door', 2: 'door', 3: 'door',
         4: 'sidewalk', 5: 'green light', 6: 'red light', 7: 'yellow light'
@@ -45,7 +51,8 @@ def run_benchmark():
     valid_nav_classes = ['car', 'person', 'bicycle', 'motorcycle', 'bus', 'truck', 'stop sign', 'traffic light', 'fire hydrant', 'bench', 'dog', 'cat']
 
     # Collect 220 real camera frames from dataset
-    image_paths = sorted(glob.glob("dataset/train/images/*.png") + glob.glob("dataset/train/images/*.jpg"))
+    ds_images = Path(get_dataset_root()) / "dataset" / "train" / "images"
+    image_paths = sorted(glob.glob(str(ds_images / "*.png")) + glob.glob(str(ds_images / "*.jpg")))
     if len(image_paths) < 220:
         # duplicate to reach at least 220
         image_paths = (image_paths * ((220 // len(image_paths)) + 1))[:220]
