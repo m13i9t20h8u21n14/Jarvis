@@ -266,9 +266,10 @@ def run_all_scenarios():
                 ok_one = has_start and has_turn and has_last_leg and has_arrival and ended_clean
                 hp_notes.append(f"{q_name}: road={details['road_distance_m']:.0f}m, cues={len(cues)}, last_leg={has_last_leg}, arrival={has_arrival}")
             else:
-                # Kalyani: ends with water tank caution and stops cleanly
-                ok_one = has_start and has_last_leg and has_arrival and ended_clean
-                hp_notes.append(f"{q_name}: road={details['road_distance_m']:.0f}m, water_caution={has_arrival}, stopped={ended_clean}")
+                # Kalyani: <40m early slow-down warning, 25m water tank caution and clean stop
+                has_water_early = any("Water tank ahead in about 20 steps, slow down." in t for t in texts)
+                ok_one = has_start and has_water_early and has_last_leg and has_arrival and ended_clean
+                hp_notes.append(f"{q_name}: road={details['road_distance_m']:.0f}m, early_warn={has_water_early}, water_caution={has_arrival}, stopped={ended_clean}")
             hp_ok = hp_ok and ok_one
         results.append(("1. happy_path", "PASS" if hp_ok else "FAIL", "; ".join(hp_notes)))
 

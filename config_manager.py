@@ -52,6 +52,7 @@ DEFAULT_CONFIG = {
     "debug_stairs": False,
     "step_length_meters": 0.75,
     "arrival_radius_meters": 10.0,
+    "water_caution_radius_meters": 25.0,
     "turn_now_distance_meters": 7.0,
     "dataset_root": "../jarvis_datasets",
     "camera_url": "http://172.19.69.26:8080/video",
@@ -158,13 +159,15 @@ def get_step_length(config_data=None, path=None):
 
 
 def get_nav_tuning(config_data=None, path=None):
-    """Return tunable outdoor turn-by-turn thresholds (arrival_radius_m, turn_now_distance_m)."""
+    """Return tunable outdoor turn-by-turn thresholds."""
     if config_data is None:
         config_data = load_config(path)
     arrival_m = float(config_data.get("arrival_radius_meters", 10.0))
+    water_caution_m = float(config_data.get("water_caution_radius_meters", 25.0))
     turn_now_m = float(config_data.get("turn_now_distance_meters", 7.0))
     return {
         "arrival_radius_m": max(1.0, arrival_m),
+        "water_caution_radius_m": max(1.0, water_caution_m),
         "turn_now_distance_m": max(1.0, turn_now_m),
     }
 

@@ -440,6 +440,7 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         "Behind you.",
         "Caution: water tank ahead.",
         "Stop here.",
+        "Water tank ahead in about 20 steps, slow down.",
     }
 
     for n in NAV_STEP_VALUES:
@@ -455,6 +456,7 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         phrases.add(f"to {building}.")
         if is_water:
             phrases.add(f"You are near {building}.")
+            phrases.add(f"You are near {building}. Caution: water tank ahead. Stop here.")
         else:
             phrases.add(f"You have arrived at {building}.")
             phrases.add(f"{building} entrance.")
@@ -1251,6 +1253,7 @@ def main():
         step_length=get_step_length(APP_CONFIG),
         arrival_radius_m=nav_tuning["arrival_radius_m"],
         turn_now_distance_m=nav_tuning["turn_now_distance_m"],
+        water_caution_radius_m=nav_tuning["water_caution_radius_m"],
     )
     haptics = HapticFeedback()
     floor_tracker = FloorTracker()

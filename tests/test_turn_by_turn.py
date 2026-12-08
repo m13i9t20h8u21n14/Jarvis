@@ -315,8 +315,9 @@ def test_water_tank_kalyani_stops_at_road_no_open_ground_leg():
         assert not nav.active, "Navigation must end upon reaching Kalyani road point"
         assert all("entrance" not in t.lower() for t in texts), f"Unexpected open-ground leg: {texts}"
         assert all("You have arrived" not in t for t in texts), f"Should use water warning instead of 'You have arrived': {texts}"
+        assert "Water tank ahead in about 20 steps, slow down." in texts, f"Missing <40m water early warning: {texts}"
         assert spoken[-1] == ("arrival", "You are near Kalyani. Caution: water tank ahead. Stop here."), spoken[-1]
-        print("[PASS] Kalyani (natural=water): stops on road network with water tank caution, no open-ground leg.")
+        print("[PASS] Kalyani (natural=water): stops at 25m water radius with early warning & water tank caution.")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -375,6 +376,7 @@ def test_route_length_consistency_last_leg_and_arrival():
     """
     tuning = get_nav_tuning()
     assert tuning["arrival_radius_m"] == 10.0
+    assert tuning["water_caution_radius_m"] == 25.0
     assert tuning["turn_now_distance_m"] == 7.0
 
     ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
@@ -390,6 +392,7 @@ def test_route_length_consistency_last_leg_and_arrival():
                 log_path=os.path.join(tmp_dir, "nav_log.csv"),
             )
             assert nav.arrival_radius_m == 10.0
+            assert nav.water_caution_radius_m == 25.0
             assert nav.turn_now_distance_m == 7.0
 
             for cmd, osm_key, is_water in [
@@ -425,8 +428,12 @@ def test_route_length_consistency_last_leg_and_arrival():
                 texts = [txt for _t, txt, _n in spoken]
                 assert not nav.active, f"{NavCls.__name__} did not stop cleanly on {osm_key}"
                 if is_water:
+                    assert "Water tank ahead in about 20 steps, slow down." in texts, (NavCls.__name__, texts)
                     assert any("Caution: water tank ahead. Stop here." in txt for txt in texts), (NavCls.__name__, texts)
                     assert all("entrance" not in txt.lower() for txt in texts)
+                    early_idx = texts.index("Water tank ahead in about 20 steps, slow down.")
+                    stop_idx = next(i for i, t in enumerate(texts) if "Caution: water tank ahead. Stop here." in t)
+                    assert early_idx < stop_idx, (NavCls.__name__, texts)
                 else:
                     assert any("entrance" in txt.lower() for txt in texts), (NavCls.__name__, osm_key, texts)
                     assert any(txt.startswith("You have arrived at ") for txt in texts), (NavCls.__name__, osm_key, texts)

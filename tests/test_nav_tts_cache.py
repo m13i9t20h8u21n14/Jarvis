@@ -66,6 +66,8 @@ def test_nav_vocabulary_covers_all_destinations_and_step_ranges():
     assert "onto Dining Hall Road." in vocab
     assert "onto Post office road." in vocab
     assert "Did you mean Shivakumar Swamiji Gadduge or Shri Atavi Shivayogi Gadduge?" in vocab
+    assert "Water tank ahead in about 20 steps, slow down." in vocab
+    assert "You are near Kalyani. Caution: water tank ahead. Stop here." in vocab
 
 
 def test_build_alert_vocabulary_includes_nav_vocabulary():

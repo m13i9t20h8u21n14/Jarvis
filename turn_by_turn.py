@@ -283,6 +283,9 @@ class TurnByTurnNavigator:
     OFF_ROUTE_DIST_M = 15.0
     OFF_ROUTE_CONSECUTIVE = 3
     ARRIVAL_RADIUS_M = 10.0
+    WATER_CAUTION_RADIUS_M = 25.0
+    WATER_EARLY_WARN_DIST_M = 40.0
+    WATER_EARLY_WARN_MSG = "Water tank ahead in about 20 steps, slow down."
     TURN_NOW_DISTANCE_M = 7.0
     PRE_TURN_MIN_STEPS = 5.0
     PRE_TURN_MAX_STEPS = 22.0
@@ -300,6 +303,7 @@ class TurnByTurnNavigator:
         log_path=os.path.join("logs", "nav_log.csv"),
         arrival_radius_m=None,
         turn_now_distance_m=None,
+        water_caution_radius_m=None,
     ):
         self.ro = route_optimizer
         self.step_length = float(step_length) if step_length else DEFAULT_STEP_LENGTH_M
@@ -308,6 +312,11 @@ class TurnByTurnNavigator:
             arrival_radius_m
             if arrival_radius_m is not None
             else tuning.get("arrival_radius_m", self.ARRIVAL_RADIUS_M)
+        )
+        self.water_caution_radius_m = float(
+            water_caution_radius_m
+            if water_caution_radius_m is not None
+            else tuning.get("water_caution_radius_m", self.WATER_CAUTION_RADIUS_M)
         )
         self.turn_now_distance_m = float(
             turn_now_distance_m
@@ -333,6 +342,7 @@ class TurnByTurnNavigator:
         self.last_nav_speak_time = -999.0
         self.last_straight_m = 0.0
         self.last_leg_spoken = False
+        self.water_early_warn_spoken = False
         self.off_route_streak = 0
         self._last_fix_key = None
 
@@ -407,6 +417,7 @@ class TurnByTurnNavigator:
         self.next_turn_idx = 0
         self.last_straight_m = 0.0
         self.last_leg_spoken = False
+        self.water_early_warn_spoken = False
         self.off_route_streak = 0
         return True
 
@@ -604,12 +615,14 @@ class TurnByTurnNavigator:
                 self.anchor_time = now_ts
                 self.stationary_repeated = False
 
-        # 4. Arrival check (against route_details snapped target for water / building entrance)
+        # 4. Arrival / water caution check (water features use separate water_caution_radius_m)
+        is_water = bool(self.current_dest.get("is_water"))
         dest_lat = float((self.route_details or {}).get("target_lat", self.current_dest["lat"]))
         dest_lon = float((self.route_details or {}).get("target_lon", self.current_dest["lon"]))
         dist_to_dest_m = self.ro.haversine(lat, lon, dest_lat, dest_lon)
-        if dist_to_dest_m <= self.arrival_radius_m:
-            if self.current_dest.get("is_water"):
+        stop_radius_m = self.water_caution_radius_m if is_water else self.arrival_radius_m
+        if dist_to_dest_m <= stop_radius_m:
+            if is_water:
                 arr_msg = f"You are near {self.current_dest['spoken_name']}. Caution: water tank ahead. Stop here."
                 self.logger.log("arrival", arr_msg, loc=loc)
                 self.stop()
@@ -664,9 +677,10 @@ class TurnByTurnNavigator:
 
         remaining_road_m = max(0.0, self.total_road_m - progress_m)
 
-        # 8. End of road route -> speak last-leg instruction (or water caution at road edge)
-        if remaining_road_m <= self.arrival_radius_m and not self.last_leg_spoken:
-            if self.current_dest.get("is_water"):
+        # 8. End of road / water caution zone & early water warning (< 40 m)
+        end_trigger_m = self.water_caution_radius_m if is_water else self.arrival_radius_m
+        if remaining_road_m <= end_trigger_m and not self.last_leg_spoken:
+            if is_water:
                 leg_msg = f"You are near {self.current_dest['spoken_name']}. Caution: water tank ahead. Stop here."
                 self.last_leg_spoken = True
                 self.last_instruction = leg_msg
@@ -699,6 +713,19 @@ class TurnByTurnNavigator:
             self.last_nav_speak_time = now_ts
             self.logger.log("instruction", leg_msg, loc=loc)
             return [("instruction", leg_msg, True)]
+
+        if (
+            is_water
+            and not self.water_early_warn_spoken
+            and remaining_road_m < self.WATER_EARLY_WARN_DIST_M
+        ):
+            self.water_early_warn_spoken = True
+            warn_msg = self.WATER_EARLY_WARN_MSG
+            self.last_instruction = warn_msg
+            self.pending_instruction = warn_msg
+            self.last_nav_speak_time = now_ts
+            self.logger.log("instruction", warn_msg, loc=loc)
+            return [("instruction", warn_msg, True)]
 
         # 9. Next upcoming turn node ("In 20 steps, ..." and "Turn ... now.")
         next_ev = self.turn_events[self.next_turn_idx] if self.next_turn_idx < len(self.turn_events) else None
