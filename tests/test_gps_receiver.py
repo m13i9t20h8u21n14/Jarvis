@@ -149,7 +149,36 @@ def test_curl_endpoints():
         assert abs(loc.speed - 1.5) < 1e-5
         print(f"  [POST FORM PASS] lat={loc.lat}, lon={loc.lon}, acc={loc.accuracy}m, age={loc.age:.2f}s")
 
-        # D. Test invalid payload returns 400
+        # D. Test Traccar Client v9+ nested JSON payload
+        print("  -> Testing curl POST (Traccar Client nested JSON payload)...")
+        traccar_json = json.dumps({
+            "device_id": "test-phone",
+            "location": {
+                "timestamp": "2026-12-08T11:55:00Z",
+                "coords": {
+                    "latitude": 13.3240,
+                    "longitude": 77.1510,
+                    "accuracy": 3.2,
+                    "speed": 1.1,
+                    "heading": 45.0,
+                },
+            },
+        })
+        res = subprocess.run(
+            ["curl", "-s", "-X", "POST", "-H", "Content-Type: application/json", "-d", traccar_json, f"http://127.0.0.1:{TEST_PORT}/"],
+            capture_output=True, text=True
+        )
+        assert res.returncode == 0, f"curl POST Traccar JSON failed: {res.stderr}"
+        resp_json = json.loads(res.stdout)
+        assert resp_json.get("status") == "success"
+        loc = get_current_location(filename=TEST_FILE)
+        assert abs(loc.lat - 13.3240) < 1e-5
+        assert abs(loc.lon - 77.1510) < 1e-5
+        assert abs(loc.accuracy - 3.2) < 1e-5
+        assert abs(loc.bearing - 45.0) < 1e-5
+        assert abs(loc.speed - 1.1) < 1e-5
+
+        # E. Test invalid payload returns 400
         print("  -> Testing invalid curl request (missing lon)...")
         res = subprocess.run(
             ["curl", "-s", f"http://127.0.0.1:{TEST_PORT}/?lat=13.3230"],

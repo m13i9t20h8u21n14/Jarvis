@@ -4,7 +4,26 @@
   "debug_stairs": false,
   "step_length_meters": 0.75,
   "dataset_root": "../jarvis_datasets",
-  "camera_url": "http://172.19.69.26:8080/video",
+  "camera_url": "http://10.136.120.184:8080/video",
+  "show_window": true,
+  "microphone": "Microphone Array",
+  "wake_engine": "vosk",
+  "wake_keyword": "jarvis",
+  "vosk_model_dir": "models/vosk/vosk-model-small-en-us-0.15",
+  "vosk_grammar": [
+    "jarvis",
+    "hey jarvis",
+    "[unk]"
+  ],
+  "vosk_debounce_s": 1.5,
+  "wake_whisper_chunk_s": 2.0,
+  "picovoice_key": "",
+  "porcupine_sensitivity": 0.6,
+  "wake_phrase": "hey_jarvis",
+  "wake_model_path": "models/wake/hey_jarvis_custom.onnx",
+  "wake_fallback_to_bundled": true,
+  "wake_threshold": 0.6,
+  "vad_min_rms": 0.005,
   "modes": {
     "indoor": {
       "depth_checkpoint": "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",

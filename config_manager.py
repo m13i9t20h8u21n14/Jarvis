@@ -53,6 +53,21 @@ DEFAULT_CONFIG = {
     "step_length_meters": 0.75,
     "dataset_root": "../jarvis_datasets",
     "camera_url": "http://172.19.69.26:8080/video",
+    "show_window": True,
+    "microphone": "Microphone Array",
+    "wake_engine": "vosk",
+    "wake_keyword": "jarvis",
+    "vosk_model_dir": "models/vosk/vosk-model-small-en-us-0.15",
+    "vosk_grammar": ["jarvis", "hey jarvis", "[unk]"],
+    "vosk_debounce_s": 1.5,
+    "wake_whisper_chunk_s": 2.0,
+    "picovoice_key": "",
+    "porcupine_sensitivity": 0.6,
+    "wake_phrase": "hey_jarvis",
+    "wake_model_path": "",
+    "wake_fallback_to_bundled": True,
+    "wake_threshold": 0.6,
+    "vad_min_rms": 0.005,
     "modes": DEFAULT_MODES
 }
 
@@ -167,4 +182,134 @@ def get_camera_url(config_data=None, path=None):
     if config_data is None:
         config_data = load_config(path)
     return str(config_data.get("camera_url") or DEFAULT_CONFIG["camera_url"]).strip()
+
+
+def get_show_window(config_data=None, path=None):
+    """Return whether Jarvis View detection window should be shown by default."""
+    if config_data is None:
+        config_data = load_config(path)
+    return bool(config_data.get("show_window", True))
+
+
+def get_microphone(config_data=None, path=None):
+    """Return configured input microphone index or name substring."""
+    if config_data is None:
+        config_data = load_config(path)
+    mic = config_data.get("microphone", DEFAULT_CONFIG["microphone"])
+    return mic
+
+
+def get_wake_phrase(config_data=None, path=None):
+    """Return configured wake phrase / openWakeWord model name."""
+    if config_data is None:
+        config_data = load_config(path)
+    return str(config_data.get("wake_phrase") or DEFAULT_CONFIG["wake_phrase"]).strip()
+
+
+def get_wake_model_path(config_data=None, path=None):
+    """Return custom .onnx/.tflite wake model path from config.json, or '' if using bundled."""
+    if config_data is None:
+        config_data = load_config(path)
+    raw = str(config_data.get("wake_model_path") or "").strip()
+    if not raw:
+        return ""
+    if os.path.isabs(raw):
+        return os.path.abspath(raw)
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.abspath(os.path.join(base_dir, raw))
+
+
+def get_wake_fallback_enabled(config_data=None, path=None):
+    """Return whether VoiceEngine should fall back to bundled wake_phrase if custom model fails."""
+    if config_data is None:
+        config_data = load_config(path)
+    return bool(config_data.get("wake_fallback_to_bundled", True))
+
+
+def get_wake_threshold(config_data=None, path=None):
+    """Return openWakeWord detection threshold."""
+    if config_data is None:
+        config_data = load_config(path)
+    return float(config_data.get("wake_threshold", DEFAULT_CONFIG["wake_threshold"]))
+
+
+def get_vad_min_rms(config_data=None, path=None):
+    """Return minimum absolute RMS floor for adaptive VAD."""
+    if config_data is None:
+        config_data = load_config(path)
+    return float(config_data.get("vad_min_rms", DEFAULT_CONFIG["vad_min_rms"]))
+
+
+def get_wake_engine(config_data=None, path=None):
+    """Return selected wake engine: 'vosk' (default), 'porcupine', 'oww', or 'whisper'."""
+    if config_data is None:
+        config_data = load_config(path)
+    raw = str(config_data.get("wake_engine") or DEFAULT_CONFIG["wake_engine"]).strip().lower()
+    if raw in ("oww", "openwakeword"):
+        return "oww"
+    if raw in ("porcupine", "pvporcupine"):
+        return "porcupine"
+    if raw == "whisper":
+        return "whisper"
+    return "vosk"
+
+
+def get_vosk_model_dir(config_data=None, path=None):
+    """Return resolved directory for Vosk small English model."""
+    if config_data is None:
+        config_data = load_config(path)
+    raw = str(config_data.get("vosk_model_dir") or DEFAULT_CONFIG["vosk_model_dir"]).strip()
+    if os.path.isabs(raw):
+        return os.path.abspath(raw)
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.abspath(os.path.join(base_dir, raw))
+
+
+def get_vosk_grammar(config_data=None, path=None):
+    """Return Vosk grammar phrase list."""
+    if config_data is None:
+        config_data = load_config(path)
+    gram = config_data.get("vosk_grammar")
+    if isinstance(gram, list) and gram:
+        return [str(x) for x in gram]
+    return list(DEFAULT_CONFIG["vosk_grammar"])
+
+
+def get_vosk_debounce_s(config_data=None, path=None):
+    """Return Vosk trigger debounce window in seconds (default 1.5)."""
+    if config_data is None:
+        config_data = load_config(path)
+    return float(config_data.get("vosk_debounce_s", DEFAULT_CONFIG["vosk_debounce_s"]))
+
+
+def get_whisper_chunk_s(config_data=None, path=None):
+    """Return Whisper fallback wake-spotting window in seconds (default 2.0)."""
+    if config_data is None:
+        config_data = load_config(path)
+    return float(config_data.get("wake_whisper_chunk_s", DEFAULT_CONFIG["wake_whisper_chunk_s"]))
+
+
+def get_wake_keyword(config_data=None, path=None):
+    """Return built-in Porcupine keyword (default 'jarvis')."""
+    if config_data is None:
+        config_data = load_config(path)
+    return str(config_data.get("wake_keyword") or DEFAULT_CONFIG["wake_keyword"]).strip().lower()
+
+
+def get_picovoice_key(config_data=None, path=None):
+    """Return Picovoice AccessKey from PICOVOICE_ACCESS_KEY env var or config.json picovoice_key."""
+    env_key = str(os.environ.get("PICOVOICE_ACCESS_KEY") or "").strip()
+    if env_key:
+        return env_key
+    if config_data is None:
+        config_data = load_config(path)
+    return str(config_data.get("picovoice_key") or "").strip()
+
+
+def get_porcupine_sensitivity(config_data=None, path=None):
+    """Return Porcupine detection sensitivity in [0.0, 1.0] (default 0.6)."""
+    if config_data is None:
+        config_data = load_config(path)
+    val = float(config_data.get("porcupine_sensitivity", DEFAULT_CONFIG["porcupine_sensitivity"]))
+    return max(0.0, min(1.0, val))
 

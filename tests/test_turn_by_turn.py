@@ -16,6 +16,7 @@ from gps_receiver import LocationResult
 from route_optimizer import RouteOptimizer
 from turn_by_turn import (
     NAV_LOG_HEADERS,
+    NavLogger,
     TurnByTurnNavigator,
     classify_manoeuvre,
     format_road_name,
@@ -143,9 +144,11 @@ def test_recorded_track_main_gate_to_dining_hall_and_hazard():
     tmp_dir = tempfile.mkdtemp(prefix="nav_track_")
     try:
         log_path = os.path.join(tmp_dir, "nav_log.csv")
-        # Create pre-existing log to test rotation per session
-        with open(log_path, "w", encoding="utf-8") as f:
-            f.write("old session\n")
+        # Create pre-existing non-empty log to test rotation when data rows exist
+        with open(log_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(NAV_LOG_HEADERS)
+            writer.writerow(["2026-11-26T00:00:00.000", "", "", "", "", "command", "old session", "20261126_000000"])
 
         ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
         nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path=str(PROJECT_ROOT / "destinations.json"), log_path=log_path)
@@ -228,8 +231,10 @@ def test_recorded_track_main_gate_to_dining_hall_and_hazard():
         with open(log_path, "r", encoding="utf-8") as f:
             rows = list(csv.reader(f))
         assert rows[0] == NAV_LOG_HEADERS
+        assert "session_id" in NAV_LOG_HEADERS
         logged_types = {r[5] for r in rows[1:]}
         assert {"command", "instruction", "hazard", "arrival"}.issubset(logged_types), logged_types
+        assert all(r[7] == nav.logger.session_id for r in rows[1:])
         print("[PASS] Main Gate -> Dining Hall noisy track, hazard preemption, heading & log rotation.")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -310,10 +315,57 @@ def test_water_tank_kalyani_stops_at_road_no_open_ground_leg():
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_nav_logger_rotation_retention_and_session_id():
+    tmp_dir = tempfile.mkdtemp(prefix="nav_logger_")
+    try:
+        log_path = os.path.join(tmp_dir, "nav_log.csv")
+
+        # Default location points inside logs/ instead of project root
+        assert NavLogger.DEFAULT_LOG_PATH == os.path.join("logs", "nav_log.csv")
+        assert NavLogger.MAX_ROTATED_FILES == 20
+
+        # 1. Start fresh -> only header written; starting again reuses empty log without rotating
+        _logger1 = NavLogger(log_path=log_path, session_id="20261127_100000")
+        _logger2 = NavLogger(log_path=log_path, session_id="20261127_100001")
+        assert glob.glob(os.path.join(tmp_dir, "nav_log_*.csv")) == []
+
+        # 2. Write a data row, then rotate across 25 sessions -> keep at most 20 rotated files
+        _logger2.log("command", "go to dining hall")
+        for i in range(25):
+            logger = NavLogger(log_path=log_path, session_id=f"20261127_1001{i:02d}")
+            logger.log("instruction", f"step {i}")
+
+        rotated = sorted(glob.glob(os.path.join(tmp_dir, "nav_log_*.csv")))
+        assert len(rotated) == 20, f"Expected 20 retained rotated files, got {len(rotated)}"
+
+        # Verify current nav_log.csv contains header + 8 columns including session_id
+        with open(log_path, "r", encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+        assert rows[0] == NAV_LOG_HEADERS
+        assert rows[1][-1] == "20261127_100124"
+
+        # 3. With rotate=False, a single file can hold multiple sessions distinguished by session_id
+        shared_path = os.path.join(tmp_dir, "shared_nav_log.csv")
+        s1 = NavLogger(log_path=shared_path, rotate=False, session_id="session_A")
+        s1.log("command", "first session event")
+        s2 = NavLogger(log_path=shared_path, rotate=False, session_id="session_B")
+        s2.log("command", "second session event")
+        assert glob.glob(os.path.join(tmp_dir, "shared_nav_log_*.csv")) == []
+        with open(shared_path, "r", encoding="utf-8") as f:
+            shared_rows = list(csv.reader(f))
+        assert len(shared_rows) == 3
+        assert shared_rows[0] == NAV_LOG_HEADERS
+        assert shared_rows[1][-1] == "session_A"
+        assert shared_rows[2][-1] == "session_B"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_commands_aliases_and_disambiguation()
     test_manoeuvre_classification_and_heading_and_stationary()
     test_recorded_track_main_gate_to_dining_hall_and_hazard()
     test_off_route_recalculation()
     test_water_tank_kalyani_stops_at_road_no_open_ground_leg()
+    test_nav_logger_rotation_retention_and_session_id()
     print("\nALL TURN-BY-TURN NAVIGATION TESTS PASSED!")

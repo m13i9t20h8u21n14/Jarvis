@@ -141,9 +141,31 @@ def _extract_param(params, *keys):
 
 def parse_gps_payload(raw_params):
     """
-    Parses and standardizes GPSLogger parameters into:
+    Parses and standardizes GPSLogger / Traccar Client payloads (flat query/form/JSON
+    or nested Traccar JSON {"location": {"coords": {...}, "timestamp": ...}}) into:
     lat, lon, accuracy, bearing, speed, phone_time, received_at, timestamp.
     """
+    if isinstance(raw_params, list):
+        raw_params = raw_params[-1] if raw_params else {}
+    if not isinstance(raw_params, dict):
+        return None
+
+    # Unwrap Traccar Client v9+ nested JSON payload
+    loc_obj = raw_params.get("location")
+    if isinstance(loc_obj, list):
+        loc_obj = loc_obj[-1] if loc_obj else {}
+    if isinstance(loc_obj, dict):
+        merged = dict(raw_params)
+        merged.update(loc_obj)
+        coords_obj = loc_obj.get("coords")
+        if isinstance(coords_obj, dict):
+            merged.update(coords_obj)
+        raw_params = merged
+    elif isinstance(raw_params.get("coords"), dict):
+        merged = dict(raw_params)
+        merged.update(raw_params["coords"])
+        raw_params = merged
+
     lat_val = _extract_param(raw_params, "lat", "latitude")
     lon_val = _extract_param(raw_params, "lon", "lng", "longitude")
 
@@ -204,10 +226,11 @@ class GPSHandler(BaseHTTPRequestHandler):
             print(f"[GPS Receiver] GET fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
             self._send_json_response(200, {"status": "success", "method": "GET", "received": payload})
         else:
+            print(f"[GPS Receiver] Ignored GET (path={self.path})")
             self._send_json_response(400, {"status": "error", "message": "Missing or invalid lat/lon parameters"})
 
     def do_POST(self):
-        """Accepts GPSLogger payload via POST (JSON or form-urlencoded)."""
+        """Accepts GPSLogger / Traccar payload via POST (JSON or form-urlencoded)."""
         content_length = int(self.headers.get('Content-Length', 0))
         post_data = self.rfile.read(content_length) if content_length > 0 else b""
 
@@ -215,7 +238,8 @@ class GPSHandler(BaseHTTPRequestHandler):
         content_type = self.headers.get('Content-Type', '').lower()
 
         # Parse body based on content type
-        if 'application/json' in content_type or (post_data.strip().startswith(b'{') and post_data.strip().endswith(b'}')):
+        stripped = post_data.strip()
+        if 'application/json' in content_type or (stripped.startswith((b'{', b'[')) and stripped.endswith((b'}', b']'))):
             try:
                 raw_params = json.loads(post_data.decode('utf-8'))
             except Exception:
@@ -228,7 +252,7 @@ class GPSHandler(BaseHTTPRequestHandler):
 
         # Also incorporate query parameters from URL if present
         parsed_url = urllib.parse.urlparse(self.path)
-        if parsed_url.query:
+        if parsed_url.query and isinstance(raw_params, dict):
             url_params = urllib.parse.parse_qs(parsed_url.query)
             for k, v in url_params.items():
                 if k not in raw_params:
@@ -241,6 +265,8 @@ class GPSHandler(BaseHTTPRequestHandler):
             print(f"[GPS Receiver] POST fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
             self._send_json_response(200, {"status": "success", "method": "POST", "received": payload})
         else:
+            preview = post_data[:200].decode('utf-8', errors='replace')
+            print(f"[GPS Receiver] Ignored POST (path={self.path}): {preview}")
             self._send_json_response(400, {"status": "error", "message": "Missing or invalid lat/lon parameters"})
 
     def log_message(self, format, *args):

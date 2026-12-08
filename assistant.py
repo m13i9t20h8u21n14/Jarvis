@@ -13,11 +13,12 @@ import math
 import queue
 import urllib.request
 import asyncio
+import heapq
 import tempfile
 import edge_tts
 from collections import deque
 from itertools import count
-from voice_engine import VoiceEngine
+from voice_engine import VoiceEngine, resolve_wake_phrase, ensure_listening_beep_file
 from gps_receiver import start_gps_server, get_current_location, get_lan_ips, get_gpslogger_url
 from risk_scoring import RiskScoringEngine
 from hazard_database import HazardDatabase
@@ -41,12 +42,38 @@ from perception.stair_detector import StairDetector
 from haptics import HapticFeedback
 
 def parse_args(argv=None):
-    """Parse CLI flags for display mode and camera stream override."""
+    """Parse CLI flags for display mode, camera URL, microphone, and wake debug."""
     parser = argparse.ArgumentParser(description="Jarvis Navigation Assistant")
-    parser.add_argument("--show", action="store_true", help="Display annotated Jarvis View window")
+    parser.add_argument("--show", dest="show", action="store_true", default=None, help="Display annotated Jarvis View window (default)")
+    parser.add_argument("--no-show", "--headless", dest="show", action="store_false", help="Disable Jarvis View display window for headless low-latency mode")
     parser.add_argument("--camera", type=str, default=None, help="Camera stream URL (overrides config.json camera_url)")
+    parser.add_argument("--mic", type=str, default=None, help="Microphone device index or name substring (overrides config.json microphone)")
+    parser.add_argument("--wake-engine", type=str, default=None, help="Wake engine: 'vosk' (default), 'porcupine', 'oww', or 'whisper'")
+    parser.add_argument("--wake-phrase", type=str, default=None, help="Bundled openWakeWord fallback phrase/model (hey_jarvis, alexa, hey_mycroft)")
+    parser.add_argument("--wake-model", type=str, default=None, help="Custom openWakeWord .onnx/.tflite model path (overrides config.json wake_model_path)")
+    parser.add_argument("--debug-wake", dest="debug_wake", action="store_true", default=False, help="Print live wake diagnostics and speech-end-to-wake delay")
     args, _unknown = parser.parse_known_args(argv)
     return args
+
+
+def resolve_microphone(args, config_data):
+    """Return CLI --mic override (parsed as int if numeric) or config microphone."""
+    cli_mic = getattr(args, "mic", None) if args is not None else None
+    raw = cli_mic if (cli_mic is not None and str(cli_mic).strip() != "") else get_microphone(config_data)
+    if isinstance(raw, int):
+        return raw
+    s = str(raw).strip()
+    if s.lstrip("-").isdigit():
+        return int(s)
+    return s
+
+
+def resolve_show_window(args, config_data):
+    """Return CLI --show/--no-show override if supplied, otherwise config show_window (default True)."""
+    cli_show = getattr(args, "show", None) if args is not None else None
+    if cli_show is not None:
+        return bool(cli_show)
+    return get_show_window(config_data)
 
 
 def resolve_camera_url(args, config_data):
@@ -149,6 +176,116 @@ def update_object_history(object_history, obj_id, obs_type, box_area, center_x, 
 
     return moving_away, passing_safely
 
+
+class ObstacleStabilizer:
+    """
+    Hysteresis filter preventing spoken obstacle flip-flop when competing objects alternate.
+    Switches away from the current obstacle type only when:
+      - No active obstacle exists yet, OR time_since_last_spoken >= repeat_cooldown, OR
+      - The challenger has been top-ranked for >= streak_required consecutive frames, OR
+      - The challenger distance is <= urgent_steps, OR
+      - The challenger risk_score exceeds current risk by > risk_margin (20%).
+    Otherwise keeps the current obstacle until it disappears (detected=False) or repeat_cooldown passes.
+    """
+
+    def __init__(self, streak_required=5, urgent_steps=2, risk_margin=0.20, repeat_cooldown=8.0):
+        self.streak_required = int(streak_required)
+        self.urgent_steps = int(urgent_steps)
+        self.risk_margin = float(risk_margin)
+        self.repeat_cooldown = float(repeat_cooldown)
+        self.reset()
+
+    def reset(self):
+        self.current = None
+        self.challenger_type = None
+        self.challenger_streak = 0
+
+    def update(
+        self,
+        detected,
+        obs_type=None,
+        steps=0,
+        location="ahead",
+        command="Stop",
+        risk_score=0.0,
+        time_since_last_spoken=0.0,
+        fallback_candidate=None,
+    ):
+        if not detected or not obs_type:
+            self.reset()
+            return False, None
+
+        top = {
+            "obs_type": obs_type,
+            "steps": int(steps),
+            "location": location,
+            "command": command,
+            "risk_score": float(risk_score),
+        }
+
+        if self.current is None:
+            self.current = top
+            self.challenger_type = None
+            self.challenger_streak = 0
+            return True, dict(self.current)
+
+        if obs_type == self.current["obs_type"]:
+            self.current = top
+            self.challenger_type = None
+            self.challenger_streak = 0
+            return True, dict(self.current)
+
+        if self.challenger_type == obs_type:
+            self.challenger_streak += 1
+        else:
+            self.challenger_type = obs_type
+            self.challenger_streak = 1
+
+        if fallback_candidate is not None:
+            self.current = dict(fallback_candidate)
+
+        allow_switch = (
+            (self.challenger_streak >= self.streak_required)
+            or (top["steps"] <= self.urgent_steps)
+            or (top["risk_score"] > self.current["risk_score"] * (1.0 + self.risk_margin))
+            or (time_since_last_spoken >= self.repeat_cooldown)
+        )
+        if allow_switch:
+            self.current = top
+            self.challenger_type = None
+            self.challenger_streak = 0
+            return True, dict(self.current)
+
+        return True, dict(self.current)
+
+
+def route_user_command(question, navigator, loc=None, calibration_active=False):
+    """
+    Route a user query explicitly to calibration, turn-by-turn navigation, or Gemini.
+    Only explicit navigation patterns trigger TurnByTurnNavigator; all general questions
+    (e.g. 'Can you find my wallet?') route to Gemini.
+    Returns (route_target, payload):
+      - ('calibrate_start', None)
+      - ('calibrate_done', None)
+      - ('nav', list_of_messages)
+      - ('gemini', None)
+    """
+    q_lower = " ".join(str(question or "").lower().strip().split())
+    if not q_lower:
+        return "gemini", None
+
+    if re.search(r"\bcalibrate\s+steps?\b", q_lower):
+        return "calibrate_start", None
+
+    if calibration_active and re.search(r"\bdone\b", q_lower):
+        return "calibrate_done", None
+
+    handled_nav, nav_msgs = navigator.handle_command(question, loc=loc)
+    if handled_nav:
+        return "nav", nav_msgs
+
+    return "gemini", None
+
 # Ensure the script runs in its own directory
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
@@ -162,6 +299,21 @@ from config_manager import (
     get_step_length,
     set_step_length,
     get_camera_url,
+    get_show_window,
+    get_microphone,
+    get_wake_phrase,
+    get_wake_model_path,
+    get_wake_fallback_enabled,
+    get_wake_threshold,
+    get_vad_min_rms,
+    get_wake_engine,
+    get_wake_keyword,
+    get_picovoice_key,
+    get_porcupine_sensitivity,
+    get_vosk_model_dir,
+    get_vosk_grammar,
+    get_vosk_debounce_s,
+    get_whisper_chunk_s,
 )
 
 APP_CONFIG = load_config()
@@ -181,6 +333,7 @@ PRIORITY_SYSTEM = 1
 PRIORITY_NAV = 2
 TTS_CACHE_DIR = "tts_cache"
 EDGE_TTS_VOICE = "en-US-JennyNeural"
+EDGE_TTS_RATE = "+25%"
 tts_queue = queue.PriorityQueue()
 _tts_seq = count()
 current_tts_priority = 99
@@ -193,8 +346,173 @@ def get_tts_cache_path(phrase, cache_dir=TTS_CACHE_DIR):
     slug = re.sub(r"[^a-z0-9]+", "_", norm.lower()).strip("_")[:32] or "phrase"
     return os.path.join(cache_dir, f"{slug}_{digest}.mp3")
 
-def build_alert_vocabulary(config_data, class_names=None):
-    """Build the fixed alert and status vocabulary for pre-cached Edge-TTS playback."""
+NAV_STEP_VALUES = tuple(list(range(1, 31)) + list(range(40, 501, 10)))
+
+
+def quantize_nav_steps(steps):
+    """Snap integer step count into the pre-cached NAV_STEP_VALUES set (1-30, 40-500 by tens)."""
+    n = int(round(steps))
+    if n <= 1:
+        return 1
+    if n <= 30:
+        return n
+    if n >= 500:
+        return 500
+    snapped = int(round(n / 10.0) * 10)
+    return max(30, min(500, snapped))
+
+
+def _load_spoken_destinations(destinations_path="destinations.json"):
+    """Load (spoken_name, is_water) tuples from destinations.json."""
+    if not destinations_path or not os.path.exists(destinations_path):
+        resolved = os.path.join(os.path.dirname(os.path.abspath(__file__)), "destinations.json")
+        if os.path.exists(resolved):
+            destinations_path = resolved
+        else:
+            return []
+    try:
+        with open(destinations_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw_list = data.get("destinations", []) if isinstance(data, dict) else data
+        out = []
+        for item in raw_list:
+            sn = str(item.get("spoken_name") or item.get("osm_name") or "").strip()
+            if sn:
+                out.append((sn, item.get("natural") == "water"))
+        return out
+    except Exception as exc:
+        print(f"[TTS Cache] Failed reading destinations from '{destinations_path}': {exc}")
+        return []
+
+
+def build_nav_vocabulary(destinations_path="destinations.json"):
+    """
+    Build the fixed campus navigation phrase & fragment set for tts_cache:
+    - 'In N steps, turn left/right' (plus U-turn) for N in 1-30 and 40-500 by tens
+    - 'Turn left/right now', 'Continue straight', 'Recalculating.', 'Waiting for location.',
+      'Navigation is only available inside Siddaganga Mutt.', 'Starting.', 'N steps.'
+    - Every building in destinations.json: '<building>.', 'You have arrived at <building>.',
+      'to <building>.', '<building> entrance.', and water tank caution fragments
+    """
+    phrases = {
+        "Turn left now.",
+        "Turn right now.",
+        "Make a U-turn now.",
+        "Turn left.",
+        "Turn right.",
+        "Make a U-turn.",
+        "Continue straight.",
+        "Starting.",
+        "Recalculating.",
+        "Waiting for location.",
+        "Navigation is only available inside Siddaganga Mutt.",
+        "You have left Siddaganga Mutt.",
+        "Navigation stopped.",
+        "I don't know that place.",
+        "No active navigation.",
+        "Straight ahead.",
+        "To your left.",
+        "To your right.",
+        "Behind you.",
+        "Caution: water tank ahead.",
+        "Stop here.",
+    }
+
+    for n in NAV_STEP_VALUES:
+        step_word = "step" if n == 1 else "steps"
+        phrases.add(f"{n} {step_word}.")
+        phrases.add(f"In {n} {step_word}, turn left.")
+        phrases.add(f"In {n} {step_word}, turn right.")
+        phrases.add(f"In {n} {step_word}, make a U-turn.")
+
+    for building, is_water in _load_spoken_destinations(destinations_path):
+        phrases.add(f"{building}.")
+        phrases.add(f"to {building}.")
+        if is_water:
+            phrases.add(f"You are near {building}.")
+        else:
+            phrases.add(f"You have arrived at {building}.")
+            phrases.add(f"{building} entrance.")
+            phrases.add(f"{building} entrance is right in front of you.")
+
+    return sorted(phrases)
+
+
+def _step_fragment(steps):
+    q_n = quantize_nav_steps(steps)
+    return f"{q_n} {'step' if q_n == 1 else 'steps'}."
+
+
+def decompose_tts_fragments(sentence, cache_dir=TTS_CACHE_DIR):
+    """
+    Decompose a single sentence into pre-cached navigation fragments when possible so
+    longer navigation prompts play from tts_cache without network latency.
+    Returns [sentence] unchanged when exact match is already cached or outside the set.
+    """
+    norm = " ".join(str(sentence).strip().split())
+    if not norm:
+        return []
+
+    direct = get_tts_cache_path(norm, cache_dir=cache_dir)
+    if os.path.exists(direct) and os.path.getsize(direct) > 0:
+        return [norm]
+
+    # "<N> steps." (quantize N > 30 into 40..500 by tens)
+    m = re.match(r"^(\d+)\s+steps?\.?$", norm, flags=re.IGNORECASE)
+    if m:
+        return [_step_fragment(int(m.group(1)))]
+
+    # "<N> steps to <building>."
+    m = re.match(r"^(\d+)\s+steps?\s+to\s+(.+?)\.?$", norm, flags=re.IGNORECASE)
+    if m:
+        return [_step_fragment(int(m.group(1))), f"to {m.group(2).strip()}."]
+
+    # "In <N> steps, turn left/right/make a U-turn [onto <road>]."
+    m = re.match(
+        r"^In\s+(\d+)\s+steps?,\s+(turn left|turn right|make a U-turn)(?:\s+onto\s+(.+?))?\.?$",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        q_n = quantize_nav_steps(int(m.group(1)))
+        step_word = "step" if q_n == 1 else "steps"
+        action = m.group(2).lower()
+        if action == "make a u-turn":
+            action = "make a U-turn"
+        parts = [f"In {q_n} {step_word}, {action}."]
+        if m.group(3):
+            parts.append(f"onto {m.group(3).strip()}.")
+        return parts
+
+    # "Turn left/right/Make a U-turn onto <road> now."
+    m = re.match(
+        r"^(Turn left|Turn right|Make a U-turn)\s+onto\s+(.+?)\s+now\.?$",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        raw_act = m.group(1).lower()
+        act_cap = "Make a U-turn" if "u-turn" in raw_act else raw_act.capitalize()
+        return [f"{act_cap} now.", f"onto {m.group(2).strip()}."]
+
+    # "<building> entrance, <N> steps <rel_dir>."
+    m = re.match(
+        r"^(.+?)\s+entrance,\s+(\d+)\s+steps?\s+(straight ahead|to your left|to your right|behind you)\.?$",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        bldg = m.group(1).strip()
+        n = int(m.group(2))
+        rel = m.group(3).lower()
+        rel_cap = "Straight ahead." if rel == "straight ahead" else f"{rel.capitalize()}."
+        return [f"{bldg} entrance.", _step_fragment(n), rel_cap]
+
+    return [norm]
+
+
+def build_alert_vocabulary(config_data, class_names=None, destinations_path="destinations.json"):
+    """Build the fixed hazard, status, and campus navigation vocabulary for Edge-TTS caching."""
     phrases = set()
     commands = ["Stop.", "Move left.", "Move right."]
     locations = ["ahead", "left", "right"]
@@ -205,6 +523,8 @@ def build_alert_vocabulary(config_data, class_names=None):
         "obstacle",
         "stairs down",
         "stairs up",
+        "door",
+        "pothole",
     }
     modes = (config_data or {}).get("modes", {})
     for mode_prof in modes.values():
@@ -223,14 +543,30 @@ def build_alert_vocabulary(config_data, class_names=None):
         for loc in locations:
             phrases.add(f"{obs.capitalize()} {loc}.")
 
+    # Complete single-file alert sentences so hazards never play with multi-fragment gaps
+    valid_cmd_loc_pairs = [
+        ("Stop", "ahead"),
+        ("Move right", "left"),
+        ("Move left", "right"),
+    ]
+    for obs in obstacle_names:
+        obs_lower = obs.lower()
+        for cmd, loc in valid_cmd_loc_pairs:
+            phrases.add(f"{cmd}, {obs_lower} {loc}, very close.")
+            for step in range(1, 11):
+                step_word = "step" if step == 1 else "steps"
+                phrases.add(f"{cmd}, {obs_lower} {loc}, {step} {step_word}.")
+
     phrases.add("Very close.")
     for step in range(0, 11):
         step_word = "step" if step == 1 else "steps"
         phrases.add(f"{step} {step_word}.")
 
+    _model_arg, _model_key, wake_display = resolve_wake_phrase((config_data or {}).get("wake_phrase", "hey_jarvis"))
     fixed_phrases = [
         "Path is clear.",
         "Caution.",
+        "Caution, surface change ahead.",
         "Surface change ahead.",
         "Sidewalk curves left ahead.",
         "Sidewalk curves right ahead.",
@@ -242,6 +578,8 @@ def build_alert_vocabulary(config_data, class_names=None):
         "Outdoor mode.",
         "Mode switch error.",
         "Location not available.",
+        "Microphone not available.",
+        "I didn't catch that.",
         "Yes, sir?",
         "Shutting down.",
         "Goodbye, sir.",
@@ -252,18 +590,108 @@ def build_alert_vocabulary(config_data, class_names=None):
         "This may take a moment.",
         "Systems online.",
         "I am scanning the area.",
+        f"Say '{wake_display}' if you need my assistance.",
+        "Say 'Jarvis' if you need my assistance.",
+        "Say 'Hey Jarvis' if you need my assistance.",
         "Say 'computer' if you need my assistance.",
     ]
     phrases.update(fixed_phrases)
+    phrases.update(build_nav_vocabulary(destinations_path=destinations_path))
     return sorted(phrases)
 
-def pregenerate_tts_cache(phrases, cache_dir=TTS_CACHE_DIR, voice=EDGE_TTS_VOICE, max_concurrency=6):
-    """Pre-generate missing vocabulary phrases into cache_dir using Edge-TTS."""
+def trim_mp3_silence(mp3_path, threshold_s16=350, pad_ms=20, min_save_ms=60):
+    """Strip leading and trailing silence from a cached MP3 file in-place via PyAV."""
+    if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
+        return False
+    try:
+        import av
+    except ImportError:
+        return False
+
+    tmp_path = f"{mp3_path}.trim.mp3"
+    try:
+        in_container = av.open(mp3_path)
+        resampler = av.AudioResampler(format="s16", layout="mono")
+        chunks = []
+        sr = 24000
+        for frame in in_container.decode(audio=0):
+            if frame.sample_rate:
+                sr = int(frame.sample_rate)
+            for rf in resampler.resample(frame):
+                chunks.append(rf.to_ndarray().reshape(-1))
+        for rf in resampler.resample(None):
+            chunks.append(rf.to_ndarray().reshape(-1))
+        in_container.close()
+
+        if not chunks:
+            return False
+        pcm = np.concatenate(chunks).astype(np.int16)
+        nz = np.where(np.abs(pcm) > int(threshold_s16))[0]
+        if len(nz) == 0:
+            return False
+
+        pad_samples = max(0, int(sr * float(pad_ms) / 1000.0))
+        start = max(0, int(nz[0]) - pad_samples)
+        end = min(len(pcm), int(nz[-1]) + pad_samples + 1)
+        min_save_samples = int(sr * float(min_save_ms) / 1000.0)
+        if (len(pcm) - (end - start)) < min_save_samples:
+            return False
+
+        trimmed = np.ascontiguousarray(pcm[start:end], dtype=np.int16)
+        out_container = av.open(tmp_path, mode="w")
+        out_stream = out_container.add_stream("libmp3lame", rate=sr)
+        out_stream.layout = "mono"
+        step = 1152
+        for i in range(0, len(trimmed), step):
+            chunk = trimmed[i : i + step]
+            af = av.AudioFrame.from_ndarray(chunk.reshape(1, -1), format="s16", layout="mono")
+            af.sample_rate = sr
+            for pkt in out_stream.encode(af):
+                out_container.mux(pkt)
+        for pkt in out_stream.encode(None):
+            out_container.mux(pkt)
+        out_container.close()
+
+        if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+            os.replace(tmp_path, mp3_path)
+            return True
+    except Exception:
+        pass
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return False
+
+
+def trim_all_cached_tts(cache_dir=TTS_CACHE_DIR):
+    """Trim leading/trailing silence across all existing MP3s inside cache_dir."""
+    if not os.path.isdir(cache_dir):
+        return 0
+    trimmed_count = 0
+    for fn in os.listdir(cache_dir):
+        if fn.lower().endswith(".mp3") and not fn.lower().endswith(".trim.mp3"):
+            if trim_mp3_silence(os.path.join(cache_dir, fn)):
+                trimmed_count += 1
+    return trimmed_count
+
+
+def pregenerate_tts_cache(
+    phrases,
+    cache_dir=TTS_CACHE_DIR,
+    voice=EDGE_TTS_VOICE,
+    rate=EDGE_TTS_RATE,
+    max_concurrency=16,
+    force_regenerate=False,
+):
+    """Pre-generate vocabulary phrases into cache_dir using Edge-TTS and trim silence."""
     os.makedirs(cache_dir, exist_ok=True)
     missing = []
     for phrase in phrases:
         path = get_tts_cache_path(phrase, cache_dir=cache_dir)
-        if not (os.path.exists(path) and os.path.getsize(path) > 0):
+        if force_regenerate or not (os.path.exists(path) and os.path.getsize(path) > 0):
             missing.append((phrase, path))
 
     cached_count = len(phrases) - len(missing)
@@ -271,7 +699,7 @@ def pregenerate_tts_cache(phrases, cache_dir=TTS_CACHE_DIR, voice=EDGE_TTS_VOICE
         print(f"[TTS Cache] All {cached_count} alert phrases already cached in '{cache_dir}'.")
         return cached_count, 0
 
-    print(f"[TTS Cache] {cached_count}/{len(phrases)} cached; pre-generating {len(missing)} alert phrases...")
+    print(f"[TTS Cache] {cached_count}/{len(phrases)} cached; generating {len(missing)} phrases (rate={rate})...")
 
     async def _generate_all():
         sem = asyncio.Semaphore(max_concurrency)
@@ -282,10 +710,11 @@ def pregenerate_tts_cache(phrases, cache_dir=TTS_CACHE_DIR, voice=EDGE_TTS_VOICE
             async with sem:
                 tmp_path = f"{out_path}.tmp"
                 try:
-                    communicate = edge_tts.Communicate(phrase, voice)
+                    communicate = edge_tts.Communicate(phrase, voice, rate=rate)
                     await communicate.save(tmp_path)
                     if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
                         os.replace(tmp_path, out_path)
+                        trim_mp3_silence(out_path)
                         generated += 1
                     elif os.path.exists(tmp_path):
                         os.remove(tmp_path)
@@ -310,21 +739,45 @@ def pregenerate_tts_cache(phrases, cache_dir=TTS_CACHE_DIR, voice=EDGE_TTS_VOICE
     return cached_count, generated_count
 
 def _enqueue_tts(text, allow_network=True, priority=PRIORITY_SYSTEM, enqueued_at=None):
-    """Push a speech sentence onto the priority queue with FIFO sequence tie-breaking."""
+    """
+    Push a speech sentence onto the priority queue with FIFO sequence tie-breaking.
+    Deduplicates identical PRIORITY_HAZARD sentences already queued.
+    """
+    clean = str(text or "").strip()
+    if not clean:
+        return False
     if enqueued_at is None:
         enqueued_at = time.perf_counter()
-    tts_queue.put((int(priority), next(_tts_seq), text.strip(), enqueued_at, bool(allow_network)))
+    prio = int(priority)
+    entry = (prio, next(_tts_seq), clean, enqueued_at, bool(allow_network))
+    with tts_queue.mutex:
+        if prio == PRIORITY_HAZARD:
+            if any(it[0] == PRIORITY_HAZARD and it[2] == clean for it in tts_queue.queue):
+                return False
+        tts_queue._put(entry)
+        tts_queue.unfinished_tasks += 1
+        tts_queue.not_empty.notify()
+    return True
 
 def speak(text, allow_network=True, priority=PRIORITY_SYSTEM):
     print(f"\nJarvis: {text}")
-    
-    # Split the text into individual sentences so the voice engine can start 
-    # speaking the first sentence instantly without waiting to buffer the whole paragraph!
-    sentences = re.split(r'(?<=[.!?]) +', text.strip())
     now = time.perf_counter()
+    full_norm = " ".join(str(text or "").strip().split())
+    if not full_norm:
+        return
+
+    # Play complete cached sentences (and complete hazard alerts) as ONE file without splitting
+    full_cache = get_tts_cache_path(full_norm)
+    if int(priority) == PRIORITY_HAZARD or (os.path.exists(full_cache) and os.path.getsize(full_cache) > 0):
+        _enqueue_tts(full_norm, allow_network=allow_network, priority=priority, enqueued_at=now)
+        return
+
+    # Split non-cached multi-sentence replies and decompose navigation prompts into cached fragments
+    sentences = re.split(r'(?<=[.!?]) +', full_norm)
     for sentence in sentences:
         if sentence.strip():
-            _enqueue_tts(sentence, allow_network=allow_network, priority=priority, enqueued_at=now)
+            for fragment in decompose_tts_fragments(sentence):
+                _enqueue_tts(fragment, allow_network=allow_network, priority=priority, enqueued_at=now)
 
 def clear_tts_queue():
     # Clear all pending messages in the queue
@@ -336,6 +789,49 @@ def clear_tts_queue():
     # Stop whatever is currently playing right now
     if pygame.mixer.music.get_busy():
         pygame.mixer.music.stop()
+
+
+def has_queued_hazard(tts_q=None):
+    """Return True if any PRIORITY_HAZARD sentence is waiting in tts_q."""
+    q = tts_queue if tts_q is None else tts_q
+    with q.mutex:
+        return any(item[0] == PRIORITY_HAZARD for item in q.queue)
+
+
+def drop_non_hazard_tts(tts_q=None):
+    """Drop PRIORITY_NAV and PRIORITY_SYSTEM entries while keeping PRIORITY_HAZARD."""
+    q = tts_queue if tts_q is None else tts_q
+    with q.mutex:
+        before = len(q.queue)
+        kept = [item for item in q.queue if item[0] == PRIORITY_HAZARD]
+        dropped = before - len(kept)
+        if dropped > 0:
+            q.queue[:] = kept
+            heapq.heapify(q.queue)
+            q.unfinished_tasks = max(0, q.unfinished_tasks - dropped)
+    return dropped
+
+
+def prepare_tts_for_wake(max_wait_s=2.0):
+    """
+    On wake detection: keep PRIORITY_HAZARD entries, drop NAV/SYSTEM entries,
+    stop non-hazard playback, and wait up to max_wait_s for hazard speech to finish.
+    """
+    drop_non_hazard_tts()
+
+    if is_speaking and current_tts_priority != PRIORITY_HAZARD:
+        try:
+            if pygame.mixer.music.get_busy():
+                pygame.mixer.music.stop()
+        except Exception:
+            pass
+
+    deadline = time.monotonic() + float(max_wait_s)
+    while time.monotonic() < deadline:
+        active_hazard = is_speaking and (current_tts_priority == PRIORITY_HAZARD)
+        if not active_hazard and not has_queued_hazard():
+            break
+        time.sleep(0.02)
 
 # Global state
 quit_flag = False
@@ -460,7 +956,7 @@ def tts_loop():
 
     while not quit_flag:
         try:
-            item = tts_queue.get(timeout=0.2)
+            item = tts_queue.get(timeout=0.05)
             if isinstance(item, tuple) and len(item) == 5:
                 item_priority, _seq, text_to_speak, enqueued_at, allow_network = item
             elif isinstance(item, tuple) and len(item) == 3:
@@ -472,6 +968,13 @@ def tts_loop():
                 item_priority = PRIORITY_SYSTEM
             else:
                 text_to_speak, enqueued_at, allow_network, item_priority = item, None, True, PRIORITY_SYSTEM
+
+            if item_priority == PRIORITY_HAZARD and enqueued_at is not None:
+                age_s = time.perf_counter() - enqueued_at
+                if age_s > 2.0:
+                    print(f"[TTS Drop Stale Hazard] age={age_s:.2f}s -> \"{text_to_speak}\"")
+                    continue
+
             current_tts_priority = item_priority
             is_speaking = True
 
@@ -484,7 +987,7 @@ def tts_loop():
                         tts_ms = (time.perf_counter() - enqueued_at) * 1000.0
                         print(f"[TTS Latency] {tts_ms:.1f} ms [CACHE] -> \"{text_to_speak}\"")
                     while pygame.mixer.music.get_busy() and not quit_flag:
-                        pygame.time.Clock().tick(60)
+                        time.sleep(0.02)
                     pygame.mixer.music.unload()
                 except Exception as e:
                     print(f"[TTS Cache Playback Error]: {e}")
@@ -494,6 +997,9 @@ def tts_loop():
 
             if not allow_network:
                 if offline_engine:
+                    if enqueued_at is not None:
+                        tts_ms = (time.perf_counter() - enqueued_at) * 1000.0
+                        print(f"[TTS Latency] {tts_ms:.1f} ms [PYTTSX3] -> \"{text_to_speak}\"")
                     offline_engine.say(text_to_speak)
                     offline_engine.runAndWait()
                 else:
@@ -503,7 +1009,7 @@ def tts_loop():
                 continue
             
             async def generate_and_play():
-                communicate = edge_tts.Communicate(text_to_speak, EDGE_TTS_VOICE)
+                communicate = edge_tts.Communicate(text_to_speak, EDGE_TTS_VOICE, rate=EDGE_TTS_RATE)
                 
                 temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
                 temp_file.close()
@@ -518,7 +1024,7 @@ def tts_loop():
                         print(f"[TTS Latency] {tts_ms:.1f} ms [LIVE] -> \"{text_to_speak}\"")
                     
                     while pygame.mixer.music.get_busy() and not quit_flag:
-                        pygame.time.Clock().tick(60)
+                        time.sleep(0.02)
                         
                     pygame.mixer.music.unload()
                 except Exception as e:
@@ -543,11 +1049,30 @@ def tts_loop():
             current_tts_priority = 99
             is_speaking = False
 
-def listen_loop():
+def listen_loop(voice_engine=None):
     global quit_flag, question_queue
-    
-    # Initialize the new Voice Engine
-    voice_engine = VoiceEngine(wake_word="computer")
+
+    if voice_engine is None:
+        voice_engine = VoiceEngine(
+            wake_engine=get_wake_engine(APP_CONFIG),
+            wake_keyword=get_wake_keyword(APP_CONFIG),
+            vosk_model_dir=get_vosk_model_dir(APP_CONFIG),
+            vosk_grammar=get_vosk_grammar(APP_CONFIG),
+            vosk_debounce_s=get_vosk_debounce_s(APP_CONFIG),
+            whisper_chunk_s=get_whisper_chunk_s(APP_CONFIG),
+            picovoice_key=get_picovoice_key(APP_CONFIG),
+            porcupine_sensitivity=get_porcupine_sensitivity(APP_CONFIG),
+            wake_phrase=get_wake_phrase(APP_CONFIG),
+            wake_model_path=get_wake_model_path(APP_CONFIG),
+            fallback_to_bundled=get_wake_fallback_enabled(APP_CONFIG),
+            wake_threshold=get_wake_threshold(APP_CONFIG),
+            microphone=get_microphone(APP_CONFIG),
+            vad_min_rms=get_vad_min_rms(APP_CONFIG),
+            on_mic_error=lambda _err: speak("Microphone not available.", allow_network=False),
+            on_empty_command=lambda: speak("I didn't catch that.", allow_network=False),
+            is_tts_busy_fn=lambda: (is_speaking or not tts_queue.empty()),
+            clear_tts_fn=prepare_tts_for_wake,
+        )
 
     # Also start a keyboard thread as backup
     def keyboard_listener():
@@ -557,43 +1082,28 @@ def listen_loop():
             if user_input.lower() == 'quit':
                 quit_flag = True
             elif user_input == '':
-                question_queue.put("Look at the image. Give me a 2-word navigation command.")
+                question_queue.put(("Look at the image. Give me a 2-word navigation command.", False))
             else:
-                question_queue.put(user_input)
-                
+                question_queue.put((user_input, False))
+
     threading.Thread(target=keyboard_listener, daemon=True).start()
 
-    # Callback when wake word is heard
-    def on_wake_word(text=""):
-        command = text.lower()
-        # Remove the wake word from the question
-        for alias in ["computer"]:
-            command = command.replace(alias, "")
-        command = command.strip()
-
-        if len(command) > 3:
-            print(f"You asked: {command}")
-            clear_tts_queue() # Interrupt!
-            question_queue.put(command)
+    # Callback when a wake-word utterance or follow-up question has been captured
+    def on_voice_command(text=""):
+        command = str(text or "").strip()
+        if not command:
             return
+        print(f"You asked: {command}")
+        drop_non_hazard_tts()
+        question_queue.put((command, True))
 
-        clear_tts_queue() # Interrupt!
-        speak("Yes, sir?")
-        print("\nListening for your command...")
+    # Start continuous openWakeWord background listening
+    voice_engine.start_listening_for_wakeword(on_voice_command)
 
-        # Listen for the actual command
-        cmd_text = voice_engine.listen_for_command(timeout=5)
-        print(f"You asked: {cmd_text}")
-
-        if cmd_text:
-            question_queue.put(cmd_text)
-            
-    # Start continuous background listening
-    voice_engine.start_listening_for_wakeword(on_wake_word)
-    
     # Keep the thread alive until quit_flag
     while not quit_flag:
         time.sleep(1)
+    voice_engine.stop()
 
 def ask_gemini(question, image_path):
     system_prompt = (
@@ -656,7 +1166,7 @@ def main():
     global quit_flag, question_queue, APP_CONFIG, DEBUG_DEPTH, DEBUG_STAIRS, last_hazard_spoken_time
 
     args = parse_args()
-    show_window = args.show
+    show_window = resolve_show_window(args, APP_CONFIG)
     use_cuda_half = torch.cuda.is_available()
     
     speak("Initializing protocols, sir. Please wait while I load the 3D vision systems. This may take a moment.", allow_network=False)
@@ -687,7 +1197,8 @@ def main():
         nav_model = None
         class_names = {}
 
-    # Pre-generate fixed alert vocabulary audio cache before starting live scan
+    # Pre-generate fixed alert vocabulary audio cache & listening beep before starting live scan
+    ensure_listening_beep_file(TTS_CACHE_DIR)
     pregenerate_tts_cache(build_alert_vocabulary(APP_CONFIG, class_names))
 
     # Start TTS loop thread early so camera retry & startup notices are spoken
@@ -711,17 +1222,48 @@ def main():
         speak("Error, sir. I am unable to access the phone camera feed at that IP address.")
         return
 
+    # Initialize Voice Engine (Vosk default; also supports porcupine, oww, and whisper fallback)
+    wake_engine_cfg = getattr(args, "wake_engine", None) or get_wake_engine(APP_CONFIG)
+    wake_phrase_cfg = getattr(args, "wake_phrase", None) or get_wake_phrase(APP_CONFIG)
+    wake_model_cfg = getattr(args, "wake_model", None) or get_wake_model_path(APP_CONFIG)
+    voice_engine = VoiceEngine(
+        wake_engine=wake_engine_cfg,
+        wake_keyword=get_wake_keyword(APP_CONFIG),
+        vosk_model_dir=get_vosk_model_dir(APP_CONFIG),
+        vosk_grammar=get_vosk_grammar(APP_CONFIG),
+        vosk_debounce_s=get_vosk_debounce_s(APP_CONFIG),
+        whisper_chunk_s=get_whisper_chunk_s(APP_CONFIG),
+        picovoice_key=get_picovoice_key(APP_CONFIG),
+        porcupine_sensitivity=get_porcupine_sensitivity(APP_CONFIG),
+        wake_phrase=wake_phrase_cfg,
+        wake_model_path=wake_model_cfg,
+        fallback_to_bundled=get_wake_fallback_enabled(APP_CONFIG),
+        wake_threshold=get_wake_threshold(APP_CONFIG),
+        microphone=resolve_microphone(args, APP_CONFIG),
+        vad_min_rms=get_vad_min_rms(APP_CONFIG),
+        debug_wake=getattr(args, "debug_wake", False),
+        on_mic_error=lambda _err: speak("Microphone not available.", allow_network=False),
+        on_empty_command=lambda: speak("I didn't catch that.", allow_network=False),
+        is_tts_busy_fn=lambda: (is_speaking or not tts_queue.empty()),
+        clear_tts_fn=prepare_tts_for_wake,
+    )
+
     # Start audio listener thread
-    t = threading.Thread(target=listen_loop, daemon=True)
+    t = threading.Thread(target=listen_loop, args=(voice_engine,), daemon=True)
     t.start()
     
     cam_height = float(active_profile.get("camera_height_meters", 1.25))
     lan_ips = get_lan_ips()
-    speak(f"Systems online. {active_mode.capitalize()} mode. I am scanning the area. Say 'computer' if you need my assistance.", allow_network=False)
+    wake_display = voice_engine.display_phrase
+    speak(
+        f"Systems online. {active_mode.capitalize()} mode. I am scanning the area. "
+        f"Say '{wake_display}' if you need my assistance.",
+        allow_network=False,
+    )
     print("\n" + "="*60)
-    print("SAY 'COMPUTER' to ask a question, or press ENTER as a backup.")
+    print(f"SAY '{wake_display.upper()}' to ask a question, or press ENTER as a backup.")
     print(f"CAMERA HEIGHT: {cam_height:.2f} m ({active_mode} profile)")
-    print(f"DISPLAY WINDOW (--show): {'ON' if show_window else 'OFF (headless low-latency)'}")
+    print(f"DISPLAY WINDOW (--no-show to hide): {'ON' if show_window else 'OFF (headless low-latency)'}")
     print("GPSLOGGER PHONE URL:")
     for ip in lan_ips:
         print(f"  {get_gpslogger_url(ip, 8081)}")
@@ -748,6 +1290,12 @@ def main():
     last_spoken_obstacle = ""
     last_spoken_distance = 0
     last_spoken_is_urgent = False # Track if the last spoken hazard was urgent
+    obstacle_stabilizer = ObstacleStabilizer(
+        streak_required=5,
+        urgent_steps=URGENT_STEPS,
+        risk_margin=0.20,
+        repeat_cooldown=REPEAT_COOLDOWN,
+    )
 
     # Advanced Navigation Feature States
     object_history = {} # Tracks temporal box sizes for collision prediction
@@ -790,124 +1338,136 @@ def main():
                     speak("Waiting for location.", allow_network=False, priority=PRIORITY_NAV)
                     last_waiting_gps_warning = time.time()
             nav_events = navigator.update(cur_loc, hazard_active=hazard_active)
-            for _ev_type, nav_msg, nav_allow_net in nav_events:
-                speak(nav_msg, allow_network=nav_allow_net, priority=PRIORITY_NAV)
+            for _ev_type, nav_msg, _nav_allow_net in nav_events:
+                speak(nav_msg, allow_network=False, priority=PRIORITY_NAV)
             
         # Check if the user asked a question
         if not question_queue.empty():
-            question = question_queue.get()
+            raw_item = question_queue.get()
+            if isinstance(raw_item, tuple) and len(raw_item) == 2:
+                question, from_voice = raw_item
+            else:
+                question, from_voice = str(raw_item), False
             question_lower = question.lower().strip()
-            
-            # --- INDOOR / OUTDOOR MODE COMMANDS (Parsed locally before Gemini) ---
-            # Tolerate Whisper mis-transcriptions like "in door", "out door"
-            normalized_mode_cmd = re.sub(r"\bin\s+door\b", "indoor", question_lower)
-            normalized_mode_cmd = re.sub(r"\bout\s+door\b", "outdoor", normalized_mode_cmd)
 
-            if re.search(r"\bwhich\s+mode\b", normalized_mode_cmd):
-                speak(f"{active_mode.capitalize()} mode.")
-                continue
+            try:
+                # --- INDOOR / OUTDOOR MODE COMMANDS (Parsed locally before Gemini) ---
+                # Tolerate Whisper mis-transcriptions like "in door", "out door"
+                normalized_mode_cmd = re.sub(r"\bin\s+door\b", "indoor", question_lower)
+                normalized_mode_cmd = re.sub(r"\bout\s+door\b", "outdoor", normalized_mode_cmd)
 
-            target_mode = None
-            if re.search(r"\b(switch\s+to\s+indoor|indoor\s+mode)\b", normalized_mode_cmd):
-                target_mode = "indoor"
-            elif re.search(r"\b(switch\s+to\s+outdoor|outdoor\s+mode)\b", normalized_mode_cmd):
-                target_mode = "outdoor"
-
-            if target_mode:
-                active_mode = target_mode
-                set_active_mode(active_mode)
-                APP_CONFIG = load_config()
-                DEBUG_DEPTH = APP_CONFIG.get("debug_depth", False) or os.environ.get("DEBUG_DEPTH", "false").lower() in ("1", "true")
-                DEBUG_STAIRS = APP_CONFIG.get("debug_stairs", False) or os.environ.get("DEBUG_STAIRS", "false").lower() in ("1", "true")
-                active_profile = get_active_profile(APP_CONFIG, active_mode)
-                if depth_estimator:
-                    depth_estimator.set_mode(active_mode)
-                dist_engine.update_profile(active_profile)
-                if stair_detector:
-                    stair_detector.update_mode(active_mode, APP_CONFIG)
-                    stair_detector.reset()
-                switch_ok = True
-                if free_space_engine:
-                    free_space_engine.update_profile(active_profile)
-                    expected_scale = float(active_profile.get("depth_scale", 1.0))
-                    if (free_space_engine.dist_engine is not dist_engine or
-                            free_space_engine.dist_engine.depth_scale != expected_scale or
-                            dist_engine.depth_scale != expected_scale):
-                        print(f"[ModeSwitch ERROR] Engine or depth_scale mismatch: "
-                              f"shared={free_space_engine.dist_engine is dist_engine}, "
-                              f"fse_scale={getattr(free_space_engine.dist_engine, 'depth_scale', None)}, "
-                              f"dist_scale={getattr(dist_engine, 'depth_scale', None)}, "
-                              f"expected={expected_scale}")
-                        speak("Mode switch error.", allow_network=False)
-                        switch_ok = False
-
-                # Clear tracking histories and cached depth/floor state
-                object_history.clear()
-                highest_y_history.clear()
-                prev_raw_depth = None
-                prev_safe_floor_mask = None
-                prev_stair_result = None
-                prev_path_blocked = False
-
-                if switch_ok:
-                    speak(f"{active_mode.capitalize()} mode.", allow_network=False)
-                continue
-
-            # --- STRIDE CALIBRATION COMMANDS ---
-            if re.search(r"\bcalibrate\s+steps?\b", question_lower):
-                loc = get_current_location()
-                valid_fix, fix_err = route_optimizer.validate_gps_fix(loc)
-                if not valid_fix:
-                    speak(fix_err)
-                else:
-                    calibration_start_fix = (loc.lat, loc.lon)
-                    speak("Walk twenty steps and say done.")
-                continue
-
-            if calibration_start_fix is not None and re.search(r"\bdone\b", question_lower):
-                loc = get_current_location()
-                valid_fix, fix_err = route_optimizer.validate_gps_fix(loc)
-                if not valid_fix:
-                    speak(fix_err)
+                if re.search(r"\bwhich\s+mode\b", normalized_mode_cmd):
+                    speak(f"{active_mode.capitalize()} mode.")
                     continue
-                step_len = compute_calibrated_step_length(
-                    calibration_start_fix[0], calibration_start_fix[1],
-                    loc.lat, loc.lon, num_steps=20,
-                )
-                calibration_start_fix = None
-                if step_len is None:
-                    speak("Calibration failed, try again on a straight road.")
-                else:
-                    APP_CONFIG = set_step_length(step_len)
-                    dist_engine.set_step_length(step_len)
-                    navigator.step_length = step_len
-                    speak(f"Step length calibrated to {step_len:.2f} meters.")
-                continue
 
-            # --- LOCAL CAMPUS TURN-BY-TURN COMMANDS (Parsed before Gemini) ---
-            handled_nav, nav_msgs = navigator.handle_command(question, loc=get_current_location())
-            if handled_nav:
-                for nav_msg in nav_msgs:
-                    speak(nav_msg, allow_network=True, priority=PRIORITY_NAV)
+                target_mode = None
+                if re.search(r"\b(switch\s+to\s+indoor|indoor\s+mode)\b", normalized_mode_cmd):
+                    target_mode = "indoor"
+                elif re.search(r"\b(switch\s+to\s+outdoor|outdoor\s+mode)\b", normalized_mode_cmd):
+                    target_mode = "outdoor"
+
+                if target_mode:
+                    active_mode = target_mode
+                    set_active_mode(active_mode)
+                    APP_CONFIG = load_config()
+                    DEBUG_DEPTH = APP_CONFIG.get("debug_depth", False) or os.environ.get("DEBUG_DEPTH", "false").lower() in ("1", "true")
+                    DEBUG_STAIRS = APP_CONFIG.get("debug_stairs", False) or os.environ.get("DEBUG_STAIRS", "false").lower() in ("1", "true")
+                    active_profile = get_active_profile(APP_CONFIG, active_mode)
+                    if depth_estimator:
+                        depth_estimator.set_mode(active_mode)
+                    dist_engine.update_profile(active_profile)
+                    if stair_detector:
+                        stair_detector.update_mode(active_mode, APP_CONFIG)
+                        stair_detector.reset()
+                    switch_ok = True
+                    if free_space_engine:
+                        free_space_engine.update_profile(active_profile)
+                        expected_scale = float(active_profile.get("depth_scale", 1.0))
+                        if (free_space_engine.dist_engine is not dist_engine or
+                                free_space_engine.dist_engine.depth_scale != expected_scale or
+                                dist_engine.depth_scale != expected_scale):
+                            print(f"[ModeSwitch ERROR] Engine or depth_scale mismatch: "
+                                  f"shared={free_space_engine.dist_engine is dist_engine}, "
+                                  f"fse_scale={getattr(free_space_engine.dist_engine, 'depth_scale', None)}, "
+                                  f"dist_scale={getattr(dist_engine, 'depth_scale', None)}, "
+                                  f"expected={expected_scale}")
+                            speak("Mode switch error.", allow_network=False)
+                            switch_ok = False
+
+                    # Clear tracking histories and cached depth/floor state
+                    object_history.clear()
+                    highest_y_history.clear()
+                    prev_raw_depth = None
+                    prev_safe_floor_mask = None
+                    prev_stair_result = None
+                    prev_path_blocked = False
+
+                    if switch_ok:
+                        speak(f"{active_mode.capitalize()} mode.", allow_network=False)
+                    continue
+
+                # --- ROUTE EXPLICIT COMMANDS (Calibration / Navigation) vs GEMINI ---
+                route_target, route_payload = route_user_command(
+                    question,
+                    navigator,
+                    loc=get_current_location(),
+                    calibration_active=(calibration_start_fix is not None),
+                )
+                if route_target == "calibrate_start":
+                    loc = get_current_location()
+                    valid_fix, fix_err = route_optimizer.validate_gps_fix(loc)
+                    if not valid_fix:
+                        speak(fix_err)
+                    else:
+                        calibration_start_fix = (loc.lat, loc.lon)
+                        speak("Walk twenty steps and say done.")
+                    continue
+
+                if route_target == "calibrate_done":
+                    loc = get_current_location()
+                    valid_fix, fix_err = route_optimizer.validate_gps_fix(loc)
+                    if not valid_fix:
+                        speak(fix_err)
+                        continue
+                    step_len = compute_calibrated_step_length(
+                        calibration_start_fix[0], calibration_start_fix[1],
+                        loc.lat, loc.lon, num_steps=20,
+                    )
+                    calibration_start_fix = None
+                    if step_len is None:
+                        speak("Calibration failed, try again on a straight road.")
+                    else:
+                        APP_CONFIG = set_step_length(step_len)
+                        dist_engine.set_step_length(step_len)
+                        navigator.step_length = step_len
+                        speak(f"Step length calibrated to {step_len:.2f} meters.")
+                    continue
+
+                if route_target == "nav":
+                    for nav_msg in route_payload:
+                        speak(nav_msg, allow_network=False, priority=PRIORITY_NAV)
+                    last_warning_time = time.time()
+                    continue
+
+                # Save current frame
+                image_path = "temp_capture.jpg"
+                cv2.imwrite(image_path, frame)
+
+                speak("Processing visual data, sir.")
+                print("Jarvis is thinking... (Gemini 2.5 Flash)")
+                print("Jarvis: ", end='', flush=True)
+                ask_gemini(question, image_path)
+
+                # Cleanup
+                if os.path.exists(image_path):
+                    os.remove(image_path)
+
+                print("\nResuming navigation scan...")
                 last_warning_time = time.time()
                 continue
-            
-            # Save current frame
-            image_path = "temp_capture.jpg"
-            cv2.imwrite(image_path, frame)
-            
-            speak("Processing visual data, sir.")
-            print("Jarvis is thinking... (Gemini 2.5 Flash)")
-            print("Jarvis: ", end='', flush=True)
-            ask_gemini(question, image_path)
-            
-            # Cleanup
-            if os.path.exists(image_path):
-                os.remove(image_path)
-            
-            print("\nResuming navigation scan...")
-            last_warning_time = time.time() 
-            continue
+            finally:
+                if from_voice and not quit_flag:
+                    voice_engine.open_followup_window()
             
         # --- Navigation Mode ---
         run_depth_frame = (frame_count % 2 == 0)
@@ -975,6 +1535,7 @@ def main():
         highest_risk_score = 0
         largest_box_area = 0.0
         largest_detection = None
+        candidates_by_type = {}
 
         # UI display cap (applied before announcing to user)
         def display_score(score):
@@ -1102,6 +1663,15 @@ def main():
                         temp_location, temp_command = "ahead", "Stop"
 
                     risk_score = risk_engine.calculate_risk(obs_type, steps, temp_location)
+                    prev_c = candidates_by_type.get(obs_type)
+                    if prev_c is None or risk_score > prev_c["risk_score"]:
+                        candidates_by_type[obs_type] = {
+                            "obs_type": obs_type,
+                            "steps": int(steps),
+                            "location": temp_location,
+                            "command": temp_command,
+                            "risk_score": float(risk_score),
+                        }
                     if risk_score > highest_risk_score or (risk_score == highest_risk_score and steps < distance_steps):
                         highest_risk_score, obstacle_detected, distance_steps = risk_score, True, steps
                         obstacle_type, obstacle_location, nav_command = obs_type, temp_location, temp_command
@@ -1124,6 +1694,15 @@ def main():
                     wall_steps = free_space_engine.dist_engine.calculate_safe_forward_steps(wall.get("distance_meters", 999))
                     # Warn if the wall is 0 to 4 steps away
                     if 0 <= wall_steps <= 4:
+                        wall_risk = risk_engine.calculate_risk("Wall", wall_steps, "ahead")
+                        candidates_by_type["Wall"] = {
+                            "obs_type": "Wall",
+                            "steps": int(wall_steps),
+                            "location": "ahead",
+                            "command": "Stop",
+                            "risk_score": float(wall_risk),
+                        }
+                        highest_risk_score = wall_risk
                         obstacle_detected = True
                         obstacle_type = "Wall"
                         obstacle_location = "ahead"
@@ -1148,6 +1727,14 @@ def main():
                             else:
                                 obstacle_location = "ahead"
                                 nav_command = "Stop"
+                            highest_risk_score = risk_engine.calculate_risk(obstacle_type, distance_steps, obstacle_location)
+                            candidates_by_type[obstacle_type] = {
+                                "obs_type": obstacle_type,
+                                "steps": int(distance_steps),
+                                "location": obstacle_location,
+                                "command": nav_command,
+                                "risk_score": float(highest_risk_score),
+                            }
                             break
 
         # --- 3D Depth-Based Stair & Step-Edge Detector (same frames as depth) ---
@@ -1166,6 +1753,13 @@ def main():
             s_location = "ahead"
             s_command = "Stop"
             s_risk = risk_engine.calculate_risk(s_type, s_steps, s_location)
+            candidates_by_type[s_type] = {
+                "obs_type": s_type,
+                "steps": int(s_steps),
+                "location": s_location,
+                "command": s_command,
+                "risk_score": float(s_risk),
+            }
             # Stair detector has highest priority over generic obstacles and surface changes
             if s_risk > highest_risk_score or not obstacle_detected or obstacle_type in ("Wall", "Large structure", "Path Blocked"):
                 highest_risk_score = s_risk
@@ -1204,6 +1798,26 @@ def main():
             obstacle_location = "ahead"
             distance_steps = 0 # No step count
             nav_command = "Stop"
+            highest_risk_score = risk_engine.calculate_risk("Path Blocked", 0, "ahead")
+
+        # Hysteresis filter: prevent Wall/Door flip-flop across frames
+        cur_type = obstacle_stabilizer.current["obs_type"] if obstacle_stabilizer.current else None
+        obstacle_detected, stabilized = obstacle_stabilizer.update(
+            obstacle_detected,
+            obs_type=obstacle_type if obstacle_detected else None,
+            steps=distance_steps,
+            location=obstacle_location,
+            command=nav_command,
+            risk_score=highest_risk_score,
+            time_since_last_spoken=(time.time() - last_hazard_time),
+            fallback_candidate=candidates_by_type.get(cur_type) if cur_type else None,
+        )
+        if obstacle_detected and stabilized is not None:
+            obstacle_type = stabilized["obs_type"]
+            distance_steps = stabilized["steps"]
+            obstacle_location = stabilized["location"]
+            nav_command = stabilized["command"]
+            highest_risk_score = stabilized["risk_score"]
 
         if obstacle_detected:
             current_time = time.time()
@@ -1248,15 +1862,15 @@ def main():
                 should_speak = True
 
             if should_speak:
-                # MILITARY-STYLE CALLOUT: Fast and concise
+                # MILITARY-STYLE CALLOUT: Continuous comma phrasing for minimal TTS pause
                 if obstacle_type == "Path Blocked":
-                    msg = "Caution. Surface change ahead."
+                    msg = "Caution, surface change ahead."
                 elif distance_steps == 0:
-                    msg = f"{nav_command}. {obstacle_type.capitalize()} {obstacle_location}. Very close."
+                    msg = f"{nav_command}, {obstacle_type.lower()} {obstacle_location}, very close."
                 else:
                     spoken_steps = min(int(distance_steps), 10)
                     step_word = "step" if spoken_steps == 1 else "steps"
-                    msg = f"{nav_command}. {obstacle_type.capitalize()} {obstacle_location}. {spoken_steps} {step_word}."
+                    msg = f"{nav_command}, {obstacle_type.lower()} {obstacle_location}, {spoken_steps} {step_word}."
 
                 # SILENT HAPTIC MODE:
                 # The 5-second continuous timer applies to every type in ZERO_STEP_SILENT_TYPES.
@@ -1370,6 +1984,20 @@ def main():
                     obs_name = class_names[cls_id].capitalize()
                     cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 165, 255), 3) # Orange
                     cv2.putText(annotated_frame, obs_name, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 165, 255), 2)
+
+            # Draw active detection summary HUD (shows depth/stair/floor & YOLO hazards)
+            if obstacle_detected:
+                if obstacle_type == "Path Blocked":
+                    hud_text = f"{active_mode.upper()} | Surface change ahead"
+                else:
+                    hud_steps = f"{min(int(distance_steps), 10)}st" if distance_steps > 0 else "CLOSE"
+                    hud_text = f"{active_mode.upper()} | {nav_command}: {obstacle_type} {obstacle_location} ({hud_steps})"
+                hud_color = (0, 0, 255) if distance_steps <= 2 else (0, 200, 255)
+            else:
+                hud_text = f"{active_mode.upper()} | Path clear"
+                hud_color = (0, 255, 0)
+            cv2.rectangle(annotated_frame, (8, height - 38), (min(width - 8, 18 + len(hud_text) * 11), height - 8), (0, 0, 0), -1)
+            cv2.putText(annotated_frame, hud_text, (14, height - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.65, hud_color, 2)
 
             # Draw processed-frame wall-clock timestamp for glass-to-glass latency measurement
             ts_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]

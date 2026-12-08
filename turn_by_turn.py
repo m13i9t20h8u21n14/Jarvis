@@ -1,4 +1,5 @@
 import csv
+import glob
 import json
 import os
 import re
@@ -16,7 +17,7 @@ from route_optimizer import (
 )
 
 
-NAV_LOG_HEADERS = ["timestamp", "lat", "lon", "accuracy", "speed", "event_type", "spoken_text"]
+NAV_LOG_HEADERS = ["timestamp", "lat", "lon", "accuracy", "speed", "event_type", "spoken_text", "session_id"]
 
 
 def normalize_spoken_name(name):
@@ -163,28 +164,88 @@ def match_destination(query, destinations, threshold=80.0, ambiguity_margin=8.0)
 
 
 class NavLogger:
-    """Session-rotated CSV navigation logger writing nav_log.csv."""
+    """Session-rotated CSV navigation logger writing logs/nav_log.csv."""
 
-    def __init__(self, log_path="nav_log.csv"):
-        self.log_path = log_path
-        self._rotate_existing()
+    DEFAULT_LOG_PATH = os.path.join("logs", "nav_log.csv")
+    MAX_ROTATED_FILES = 20
+
+    def __init__(self, log_path=None, max_rotated=MAX_ROTATED_FILES, rotate=True, session_id=None):
+        self.log_path = log_path or self.DEFAULT_LOG_PATH
+        self.max_rotated = int(max_rotated)
+        self.rotate = bool(rotate)
+        self.session_id = session_id or datetime.now().strftime("%Y%m%d_%H%M%S")
+
         parent = os.path.dirname(os.path.abspath(self.log_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
+
+        if self.rotate:
+            self._rotate_existing()
+
+        # Append without rewriting header only when reusing a non-empty log (rotate=False).
+        if not self.rotate and self._has_data_rows(self.log_path):
+            return
+
         with open(self.log_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(NAV_LOG_HEADERS)
 
+    @staticmethod
+    def _has_data_rows(path):
+        """Return True if path exists and contains at least one non-empty row after the header."""
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return False
+        try:
+            with open(path, "r", newline="", encoding="utf-8") as f:
+                rows = [r for r in csv.reader(f) if any(cell.strip() for cell in r)]
+            return len(rows) > 1
+        except OSError:
+            return False
+
+    @staticmethod
+    def _rotated_sort_key(path, stem_name, ext):
+        """Order rotated files chronologically even when timestamps tie."""
+        name = os.path.basename(path)
+        prefix = f"{stem_name}_"
+        ts_val = ""
+        suffix_idx = 0
+        if name.startswith(prefix) and name.endswith(ext):
+            middle = name[len(prefix):len(name) - len(ext)] if ext else name[len(prefix):]
+            m = re.match(r"^(\d{8}_\d{6})(?:_(\d+))?$", middle)
+            if m:
+                ts_val = m.group(1)
+                suffix_idx = int(m.group(2)) if m.group(2) else 0
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0.0
+        return (ts_val, suffix_idx, mtime, name)
+
+    def _prune_rotated(self):
+        if self.max_rotated < 0:
+            return
+        stem, ext = os.path.splitext(self.log_path)
+        stem_name = os.path.basename(stem)
+        candidates = glob.glob(f"{glob.escape(stem)}_*{ext}")
+        candidates.sort(key=lambda p: self._rotated_sort_key(p, stem_name, ext), reverse=True)
+        for stale in candidates[self.max_rotated:]:
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+
     def _rotate_existing(self):
-        if os.path.exists(self.log_path) and os.path.getsize(self.log_path) > 0:
-            stem, ext = os.path.splitext(self.log_path)
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            rotated = f"{stem}_{ts}{ext}"
-            idx = 1
-            while os.path.exists(rotated):
-                rotated = f"{stem}_{ts}_{idx}{ext}"
-                idx += 1
-            os.replace(self.log_path, rotated)
+        if not self._has_data_rows(self.log_path):
+            return
+        stem, ext = os.path.splitext(self.log_path)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        rotated = f"{stem}_{ts}{ext}"
+        idx = 1
+        while os.path.exists(rotated):
+            rotated = f"{stem}_{ts}_{idx}{ext}"
+            idx += 1
+        os.replace(self.log_path, rotated)
+        self._prune_rotated()
 
     def log(self, event_type, spoken_text, loc=None, timestamp=None):
         ts_str = timestamp or datetime.now().isoformat(timespec="milliseconds")
@@ -198,7 +259,7 @@ class NavLogger:
                 spd = fix.get("speed", "")
         with open(self.log_path, "a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow([ts_str, lat, lon, acc, spd, event_type, spoken_text])
+            writer.writerow([ts_str, lat, lon, acc, spd, event_type, spoken_text, self.session_id])
 
 
 class TurnByTurnNavigator:
@@ -225,7 +286,7 @@ class TurnByTurnNavigator:
         route_optimizer: RouteOptimizer,
         step_length=DEFAULT_STEP_LENGTH_M,
         destinations_path="destinations.json",
-        log_path="nav_log.csv",
+        log_path=os.path.join("logs", "nav_log.csv"),
     ):
         self.ro = route_optimizer
         self.step_length = float(step_length) if step_length else DEFAULT_STEP_LENGTH_M
@@ -408,7 +469,7 @@ class TurnByTurnNavigator:
             return True, [msg]
 
         # 2. Repeat last instruction
-        if re.search(r"\brepeat(\s+that|\s+instruction|\s+please)?\b", q):
+        if re.search(r"\brepeat(\s+(that|the\s+instruction|last\s+instruction|instruction|please))?\b", q):
             self.logger.log("command", text, loc=loc)
             msg = self.last_instruction if (self.active and self.last_instruction) else "No active navigation."
             self.logger.log("instruction", msg, loc=loc)
@@ -441,9 +502,9 @@ class TurnByTurnNavigator:
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
-        # 5. Take me to <place>
+        # 5. Explicit destination navigation commands only (do not hijack "find ..." or general questions)
         nav_match = re.search(
-            r"(take me to|navigate to|go to|nearest|find|route to|route)\s+(the\s+)?(.+)",
+            r"\b(take\s+me\s+to|go\s+to|navigate\s+to|guide\s+me\s+to)\s+(the\s+)?(.+)",
             q,
         )
         if nav_match:

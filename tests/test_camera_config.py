@@ -9,8 +9,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("YOLO_CONFIG_DIR", tempfile.gettempdir())
 
-from config_manager import load_config, get_camera_url
-from assistant import parse_args, resolve_camera_url, connect_camera_with_retry
+from config_manager import load_config, get_camera_url, get_show_window
+from assistant import parse_args, resolve_camera_url, resolve_show_window, connect_camera_with_retry
 
 
 class FakeCapture:
@@ -115,3 +115,21 @@ def test_camera_retry_gives_up_after_60s(capsys):
     assert spoken == ["Camera not available. Retrying."]
     out = capsys.readouterr().out
     assert "http://10.0.0.99:8080/video" in out
+
+
+def test_show_window_default_and_cli_overrides():
+    cfg = load_config(str(PROJECT_ROOT / "config.json"))
+    assert cfg.get("show_window") is True
+    assert get_show_window(cfg) is True
+
+    args_default = parse_args([])
+    assert args_default.show is None
+    assert resolve_show_window(args_default, cfg) is True
+
+    args_headless = parse_args(["--no-show"])
+    assert args_headless.show is False
+    assert resolve_show_window(args_headless, cfg) is False
+
+    args_show = parse_args(["--show"])
+    assert args_show.show is True
+    assert resolve_show_window(args_show, {"show_window": False}) is True

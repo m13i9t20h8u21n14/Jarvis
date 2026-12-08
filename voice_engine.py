@@ -1,128 +1,1200 @@
+import json
+import math
 import os
-import sys
+import queue
+import re
+import shutil
 import threading
 import time
-import queue
+import urllib.request
+import wave
+import zipfile
+from collections import deque
+from pathlib import Path
 import numpy as np
-import collections
 
 try:
     import sounddevice as sd
-    # We will import faster_whisper later to prevent CUDA DLL conflicts with PyTorch!
-    WHISPER_AVAILABLE = True
+    SD_AVAILABLE = True
 except ImportError:
-    WHISPER_AVAILABLE = False
+    sd = None
+    SD_AVAILABLE = False
     print("Warning: sounddevice not installed. Voice features will be disabled.")
 
+try:
+    import vosk
+    vosk.SetLogLevel(-1)
+    VOSK_AVAILABLE = True
+except ImportError:
+    vosk = None
+    VOSK_AVAILABLE = False
+
+try:
+    import pvporcupine
+    PV_AVAILABLE = True
+except ImportError:
+    pvporcupine = None
+    PV_AVAILABLE = False
+
+try:
+    import openwakeword
+    from openwakeword.model import Model as OpenWakeWordModel
+    import openwakeword.utils
+    OWW_AVAILABLE = True
+except ImportError:
+    openwakeword = None
+    OpenWakeWordModel = None
+    OWW_AVAILABLE = False
+
+try:
+    import pygame
+except ImportError:
+    pygame = None
+
+
+KNOWN_OWW_MODELS = {
+    "hey_jarvis": "Hey Jarvis",
+    "alexa": "Alexa",
+    "hey_mycroft": "Hey Mycroft",
+    "hey_rhasspy": "Hey Rhasspy",
+    "timer": "Timer",
+    "weather": "Weather",
+}
+
+VOSK_MODEL_NAME = "vosk-model-small-en-us-0.15"
+VOSK_MODEL_URL = f"https://alphacephei.com/vosk/models/{VOSK_MODEL_NAME}.zip"
+DEFAULT_VOSK_GRAMMAR = ["jarvis", "hey jarvis", "[unk]"]
+
+
+def _is_valid_vosk_model_dir(model_path):
+    p = Path(model_path)
+    return p.is_dir() and (p / "conf").is_dir() and (p / "am" / "final.mdl").is_file()
+
+
+def ensure_vosk_model(model_dir="models/vosk/vosk-model-small-en-us-0.15", url=VOSK_MODEL_URL):
+    """
+    Download and extract vosk-model-small-en-us-0.15 into models/vosk/ if missing.
+    Prints the download size and skips cleanly when already present.
+    """
+    target = Path(model_dir)
+    if not target.is_absolute() and not target.exists():
+        repo_rel = Path(__file__).resolve().parent / target
+        if repo_rel.exists():
+            target = repo_rel
+        else:
+            target = Path(__file__).resolve().parent / target
+
+    if _is_valid_vosk_model_dir(target):
+        print(f"[Voice] Vosk model already present at '{target}'; skipping download.")
+        return str(target)
+
+    parent_dir = target.parent
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    zip_tmp = parent_dir / f"{target.name}.zip.part"
+
+    print(f"[Voice] Downloading Vosk model from {url} -> '{parent_dir}'...")
+    req = urllib.request.Request(url, headers={"User-Agent": "JarvisVoice/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        total_header = resp.headers.get("Content-Length")
+        if total_header:
+            print(f"[Voice] Download size: {int(total_header) / (1024 * 1024):.1f} MB ({total_header} bytes)")
+        downloaded = 0
+        with open(zip_tmp, "wb") as out_f:
+            while True:
+                buf = resp.read(1024 * 256)
+                if not buf:
+                    break
+                out_f.write(buf)
+                downloaded += len(buf)
+    if not total_header:
+        print(f"[Voice] Downloaded size: {downloaded / (1024 * 1024):.1f} MB ({downloaded} bytes)")
+
+    with zipfile.ZipFile(zip_tmp, "r") as zf:
+        zf.extractall(parent_dir)
+    try:
+        zip_tmp.unlink()
+    except OSError:
+        pass
+
+    extracted_default = parent_dir / VOSK_MODEL_NAME
+    if not _is_valid_vosk_model_dir(target) and _is_valid_vosk_model_dir(extracted_default):
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        extracted_default.replace(target)
+
+    if not _is_valid_vosk_model_dir(target):
+        raise RuntimeError(f"Vosk model extraction did not produce a valid model at '{target}'")
+
+    print(f"[Voice] Vosk model ready at '{target}'.")
+    return str(target)
+
+
+def resolve_wake_phrase(wake_phrase):
+    """Normalize a configured wake phrase into (model_arg, model_key, display_phrase)."""
+    raw = str(wake_phrase or "hey_jarvis").strip()
+    if raw.lower().endswith((".onnx", ".tflite")) or os.path.sep in raw or "/" in raw:
+        stem = Path(raw).stem
+        clean_stem = re.sub(r"_v\d+(?:\.\d+)*$", "", stem)
+        display = clean_stem.replace("_", " ").strip().title() or raw
+        return raw, stem, display
+
+    normalized = re.sub(r"[\s-]+", "_", raw.lower()).strip("_")
+    display = KNOWN_OWW_MODELS.get(normalized, normalized.replace("_", " ").title())
+    return normalized, normalized, display
+
+
+def list_input_devices():
+    """Return metadata dicts for all audio input devices."""
+    if not SD_AVAILABLE or sd is None:
+        return []
+    devices = sd.query_devices()
+    hostapis = sd.query_hostapis()
+    inputs = []
+    for idx, dev in enumerate(devices):
+        if int(dev.get("max_input_channels", 0)) > 0:
+            ha_idx = int(dev.get("hostapi", 0))
+            ha_name = hostapis[ha_idx]["name"] if 0 <= ha_idx < len(hostapis) else str(ha_idx)
+            inputs.append({
+                "index": idx,
+                "name": str(dev.get("name", f"Device {idx}")),
+                "hostapi": ha_name,
+                "max_input_channels": int(dev.get("max_input_channels", 1)),
+                "default_samplerate": float(dev.get("default_samplerate", 16000.0)),
+            })
+    return inputs
+
+
+def can_open_input_device(device_index, samplerate=16000, blocksize=1280, channels=1, dtype="float32"):
+    """Probe whether an input device index opens cleanly with the target stream settings."""
+    if not SD_AVAILABLE or sd is None:
+        return False, "sounddevice not installed"
+    try:
+        with sd.InputStream(
+            samplerate=samplerate,
+            blocksize=blocksize,
+            device=device_index,
+            dtype=dtype,
+            channels=channels,
+        ):
+            return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
+def select_input_device(
+    preferred=None,
+    samplerate=16000,
+    blocksize=1280,
+    input_devices=None,
+    open_check_fn=None,
+    default_input_index=None,
+    verbose=True,
+):
+    """
+    Pick an audio input device matching preferred (index or name substring).
+    Falls back to the first device that opens cleanly if preferred is unavailable.
+    Returns (device_dict_or_None, used_fallback: bool, errors: list[(index, name, err)]).
+    """
+    if input_devices is None:
+        input_devices = list_input_devices()
+    if open_check_fn is None:
+        open_check_fn = lambda idx: can_open_input_device(idx, samplerate=samplerate, blocksize=blocksize)
+    if default_input_index is None and SD_AVAILABLE and sd is not None:
+        try:
+            default_pair = sd.default.device
+            default_input_index = int(default_pair[0]) if default_pair[0] is not None else None
+        except Exception:
+            default_input_index = None
+
+    if verbose:
+        print("[Voice] Available input devices:")
+        for d in input_devices:
+            marker = " (system default)" if d["index"] == default_input_index else ""
+            print(
+                f"  [{d['index']:2d}] {d['name']} ({d['hostapi']}, ch={d['max_input_channels']}, "
+                f"sr={d['default_samplerate']:.0f}){marker}"
+            )
+
+    if not input_devices:
+        return None, False, [(None, "none", "No audio input devices found")]
+
+    by_idx = {d["index"]: d for d in input_devices}
+    preferred_candidates = []
+
+    if preferred is not None and str(preferred).strip() != "":
+        pref_str = str(preferred).strip()
+        if isinstance(preferred, int) or (pref_str.lstrip("-").isdigit()):
+            pref_idx = int(pref_str)
+            if pref_idx in by_idx:
+                preferred_candidates.append(by_idx[pref_idx])
+        else:
+            q = pref_str.lower()
+            for d in input_devices:
+                if q in d["name"].lower():
+                    preferred_candidates.append(d)
+
+    ordered = []
+    seen = set()
+    for d in preferred_candidates:
+        if d["index"] not in seen:
+            ordered.append(d)
+            seen.add(d["index"])
+
+    if default_input_index in by_idx and default_input_index not in seen:
+        ordered.append(by_idx[default_input_index])
+        seen.add(default_input_index)
+
+    for d in input_devices:
+        if d["index"] not in seen:
+            ordered.append(d)
+            seen.add(d["index"])
+
+    preferred_indices = {d["index"] for d in preferred_candidates}
+    errors = []
+    for d in ordered:
+        ok, err = open_check_fn(d["index"])
+        if ok:
+            used_fallback = bool(preferred_candidates) and (d["index"] not in preferred_indices)
+            if not preferred_candidates and preferred is not None and str(preferred).strip() != "":
+                used_fallback = True
+            if verbose:
+                if used_fallback:
+                    print(
+                        f"[Voice] Preferred microphone '{preferred}' unavailable; "
+                        f"falling back to [{d['index']}] {d['name']} ({d['hostapi']})."
+                    )
+                else:
+                    print(f"[Voice] Selected microphone [{d['index']}]: {d['name']} ({d['hostapi']}).")
+            return d, used_fallback, errors
+        errors.append((d["index"], d["name"], err))
+        if verbose:
+            print(f"[Voice] Could not open [{d['index']}] {d['name']}: {err}")
+
+    return None, bool(preferred_candidates), errors
+
+
+class AdaptiveVAD:
+    """Adaptive RMS voice activity detector using a 10 s running median noise floor."""
+
+    def __init__(
+        self,
+        samplerate=16000,
+        blocksize=1280,
+        window_seconds=10.0,
+        multiplier=3.0,
+        min_rms=0.005,
+        silence_duration_s=0.6,
+        min_clip_s=0.6,
+    ):
+        self.samplerate = int(samplerate)
+        self.blocksize = int(blocksize)
+        self.block_duration_s = float(self.blocksize) / float(self.samplerate)
+        history_len = max(1, int(round(float(window_seconds) / self.block_duration_s)))
+        self.rms_history = deque(maxlen=history_len)
+        self.multiplier = float(multiplier)
+        self.min_rms = float(min_rms)
+        self.silence_duration_s = float(silence_duration_s)
+        self.min_clip_s = float(min_clip_s)
+        self.min_clip_samples = int(round(self.samplerate * self.min_clip_s))
+        self.silence_blocks_to_flush = max(1, int(math.ceil(self.silence_duration_s / self.block_duration_s)))
+
+    @staticmethod
+    def compute_rms(samples):
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.size == 0:
+            return 0.0
+        return float(np.sqrt(np.mean(np.square(arr))))
+
+    @property
+    def noise_floor(self):
+        if not self.rms_history:
+            return 0.0
+        return float(np.median(self.rms_history))
+
+    @property
+    def threshold(self):
+        return max(self.min_rms, self.multiplier * self.noise_floor)
+
+    def process_block(self, samples, update_floor=True):
+        """Evaluate one audio block; returns (is_speech, rms, threshold, noise_floor)."""
+        rms = self.compute_rms(samples)
+        floor_before = self.noise_floor
+        thr = max(self.min_rms, self.multiplier * floor_before)
+        is_speech = rms > thr
+        if update_floor:
+            self.rms_history.append(rms)
+        return is_speech, rms, thr, floor_before
+
+    def is_clip_valid(self, audio_data):
+        """Return True when clip duration meets the >= 0.6 s requirement."""
+        return len(audio_data) >= self.min_clip_samples
+
+
+def ensure_listening_beep_file(cache_dir="tts_cache"):
+    """Create a cached two-tone listening beep WAV inside tts_cache if missing."""
+    os.makedirs(cache_dir, exist_ok=True)
+    beep_path = os.path.join(cache_dir, "listening_beep.wav")
+    if os.path.exists(beep_path) and os.path.getsize(beep_path) > 0:
+        return beep_path
+
+    sr = 22050
+    dur1 = int(0.06 * sr)
+    dur2 = int(0.08 * sr)
+    t1 = np.linspace(0, 0.06, dur1, endpoint=False)
+    t2 = np.linspace(0, 0.08, dur2, endpoint=False)
+    tone1 = 0.30 * np.hanning(dur1) * np.sin(2.0 * np.pi * 880.0 * t1)
+    tone2 = 0.32 * np.hanning(dur2) * np.sin(2.0 * np.pi * 1174.66 * t2)
+    samples = np.concatenate([tone1, tone2])
+    pcm = np.clip(samples * 32767.0, -32767, 32767).astype(np.int16)
+
+    with wave.open(beep_path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return beep_path
+
+
+def play_listening_beep(cache_dir="tts_cache"):
+    """Play the cached listening beep from tts_cache."""
+    beep_path = ensure_listening_beep_file(cache_dir=cache_dir)
+    try:
+        if pygame is not None and pygame.mixer.get_init():
+            snd = pygame.mixer.Sound(beep_path)
+            snd.play()
+            return True
+    except Exception:
+        pass
+
+    try:
+        import winsound
+        winsound.PlaySound(beep_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        return True
+    except Exception:
+        print("\a", end="", flush=True)
+        return False
+
+
 class VoiceEngine:
-    def __init__(self, wake_word="computer"):
-        self.wake_word = wake_word
-        self.model = None
-        self.running = False
+    def __init__(
+        self,
+        wake_word="hey_jarvis",
+        wake_engine="vosk",
+        wake_keyword="jarvis",
+        vosk_model_dir=None,
+        vosk_grammar=None,
+        vosk_debounce_s=1.5,
+        whisper_chunk_s=2.0,
+        picovoice_key=None,
+        porcupine_sensitivity=0.6,
+        wake_phrase=None,
+        wake_model_path=None,
+        fallback_to_bundled=True,
+        wake_threshold=0.6,
+        microphone=None,
+        vad_min_rms=0.005,
+        silence_duration_s=1.0,
+        debug_wake=False,
+        followup_window_s=8.0,
+        command_timeout_s=5.0,
+        on_mic_error=None,
+        on_empty_command=None,
+        is_tts_busy_fn=None,
+        clear_tts_fn=None,
+        beep_fn=play_listening_beep,
+    ):
+        raw_engine = str(wake_engine or "vosk").strip().lower()
+        if raw_engine in ("oww", "openwakeword"):
+            self.wake_engine = "oww"
+        elif raw_engine in ("porcupine", "pvporcupine"):
+            self.wake_engine = "porcupine"
+        elif raw_engine == "whisper":
+            self.wake_engine = "whisper"
+        else:
+            self.wake_engine = "vosk"
+
+        phrase_cfg = wake_phrase if wake_phrase is not None else wake_word
+        self.bundled_model_arg, self.bundled_model_key, self.oww_display_phrase = resolve_wake_phrase(phrase_cfg)
+        self.wake_model_arg = self.bundled_model_arg
+        self.wake_model_key = self.bundled_model_key
+        self.custom_model_path = str(wake_model_path).strip() if wake_model_path else ""
+        self.fallback_to_bundled = bool(fallback_to_bundled)
+        self.using_custom_model = False
+
+        self.porcupine_keyword = str(wake_keyword or "jarvis").strip().lower() or "jarvis"
+        self.vosk_model_dir = str(vosk_model_dir).strip() if vosk_model_dir else os.path.join("models", "vosk", VOSK_MODEL_NAME)
+        self.vosk_grammar = list(vosk_grammar) if vosk_grammar else list(DEFAULT_VOSK_GRAMMAR)
+        self.vosk_debounce_s = float(vosk_debounce_s)
+        self.whisper_chunk_s = max(0.5, float(whisper_chunk_s))
+        self.picovoice_key = str(picovoice_key).strip() if picovoice_key is not None else ""
+        self.porcupine_sensitivity = max(0.0, min(1.0, float(porcupine_sensitivity)))
+
+        if self.wake_engine == "oww":
+            self.display_phrase = self.oww_display_phrase
+        else:
+            self.display_phrase = self.porcupine_keyword.replace("_", " ").title()
+        self.wake_word = self.display_phrase.lower()
+        self.wake_threshold = float(wake_threshold)
+        self.microphone = microphone
+        self.vad_min_rms = float(vad_min_rms)
+        self.silence_duration_s = float(silence_duration_s)
+        self.debug_wake = bool(debug_wake)
+        self.followup_window_s = float(followup_window_s)
+        self.command_timeout_s = float(command_timeout_s)
+        self.on_mic_error = on_mic_error
+        self.on_empty_command = on_empty_command
+        self.is_tts_busy_fn = is_tts_busy_fn
+        self.clear_tts_fn = clear_tts_fn
+        self.beep_fn = beep_fn
+
         self.samplerate = 16000
-        self.q = queue.Queue()
-        
+        self.blocksize = 1280  # 80 ms chunk for VAD, command capture, and wake detectors
+        self.vad = AdaptiveVAD(
+            samplerate=self.samplerate,
+            blocksize=self.blocksize,
+            window_seconds=10.0,
+            multiplier=3.0,
+            min_rms=self.vad_min_rms,
+            silence_duration_s=self.silence_duration_s,
+            min_clip_s=0.6,
+        )
+
+        self.model = None       # faster-whisper command/wake model
+        self.vosk_model = None
+        self.vosk_rec = None
+        self._last_vosk_partial = ""
+        self._last_wake_trigger_mono = -1e9
+        self._last_wake_text = ""
+        self._whisper_buf = []
+        self._whisper_buf_samples = 0
+        self._whisper_had_speech = False
+        self.porcupine = None   # Picovoice Porcupine detector
+        self.porcupine_frame_length = 512
+        self._porcupine_pcm_buf = np.empty(0, dtype=np.int16)
+        self.oww_model = None   # openWakeWord detector
+        self.running = False
+        self.selected_device = None
+        self.last_wake_delay_ms = None
+        self._raw_q = queue.Queue()
+        self._command_q = queue.Queue()
+        self._followup_deadline = 0.0
+        self._followup_pending_after_tts = 0.0
+        self._lock = threading.Lock()
+        self._debug_counter = 0
+
+    def _load_vosk(self):
+        if not VOSK_AVAILABLE or vosk is None:
+            raise RuntimeError("vosk is not installed. Run: pip install vosk")
+        model_path = ensure_vosk_model(self.vosk_model_dir)
+        self.vosk_model = vosk.Model(model_path)
+        self.vosk_rec = vosk.KaldiRecognizer(
+            self.vosk_model,
+            float(self.samplerate),
+            json.dumps(self.vosk_grammar),
+        )
+        self._last_vosk_partial = ""
+        self.display_phrase = self.porcupine_keyword.replace("_", " ").title()
+        self.wake_word = self.display_phrase.lower()
+        print(
+            f"[Voice] Vosk ready: model='{model_path}' sr={self.samplerate}Hz "
+            f"grammar={self.vosk_grammar} debounce={self.vosk_debounce_s:.2f}s"
+        )
+
+    def _resolve_picovoice_key(self):
+        env_key = str(os.environ.get("PICOVOICE_ACCESS_KEY") or "").strip()
+        if env_key:
+            return env_key
+        return self.picovoice_key
+
+    def _load_porcupine(self):
+        if not PV_AVAILABLE or pvporcupine is None:
+            raise RuntimeError("pvporcupine is not installed. Run: pip install pvporcupine")
+
+        access_key = self._resolve_picovoice_key()
+        if not access_key:
+            raise RuntimeError(
+                "Missing Picovoice AccessKey. Set PICOVOICE_ACCESS_KEY env var or 'picovoice_key' in config.json."
+            )
+
+        if self.porcupine is not None:
+            try:
+                self.porcupine.delete()
+            except Exception:
+                pass
+            self.porcupine = None
+
+        self.porcupine = pvporcupine.create(
+            access_key=access_key,
+            keywords=[self.porcupine_keyword],
+            sensitivities=[self.porcupine_sensitivity],
+        )
+        if int(self.porcupine.sample_rate) != int(self.samplerate):
+            raise RuntimeError(
+                f"Porcupine sample rate mismatch: expected {self.samplerate}, got {self.porcupine.sample_rate}"
+            )
+        self.porcupine_frame_length = int(self.porcupine.frame_length)
+        self._porcupine_pcm_buf = np.empty(0, dtype=np.int16)
+        self.display_phrase = self.porcupine_keyword.replace("_", " ").title()
+        self.wake_word = self.display_phrase.lower()
+        print(
+            f"[Voice] Porcupine ready: keyword='{self.porcupine_keyword}' "
+            f"(frame_length={self.porcupine_frame_length}, sr={self.porcupine.sample_rate}Hz, "
+            f"sensitivity={self.porcupine_sensitivity:.2f})"
+        )
+
+    def _reset_wake_detector(self):
+        self._porcupine_pcm_buf = np.empty(0, dtype=np.int16)
+        self._last_vosk_partial = ""
+        self._whisper_buf = []
+        self._whisper_buf_samples = 0
+        self._whisper_had_speech = False
+        if self.vosk_rec is not None:
+            try:
+                self.vosk_rec.Reset()
+            except Exception:
+                pass
+        if self.oww_model is not None:
+            try:
+                self.oww_model.reset()
+            except Exception:
+                pass
+
+    def _resolve_custom_model_path(self):
+        raw = self.custom_model_path
+        if not raw:
+            return None
+        p = Path(raw)
+        if not p.is_absolute() and not p.exists():
+            repo_rel = Path(__file__).resolve().parent / raw
+            if repo_rel.exists():
+                p = repo_rel
+        return str(p)
+
+    def _load_openwakeword(self):
+        if not OWW_AVAILABLE or OpenWakeWordModel is None:
+            raise RuntimeError("openwakeword is not installed. Run: pip install openwakeword")
+
+        self.using_custom_model = False
+        custom_path = self._resolve_custom_model_path()
+        if custom_path:
+            if os.path.exists(custom_path):
+                framework = "tflite" if custom_path.lower().endswith(".tflite") else "onnx"
+                try:
+                    self.oww_model = OpenWakeWordModel(
+                        wakeword_models=[custom_path],
+                        inference_framework=framework,
+                    )
+                    self.wake_model_arg = custom_path
+                    model_keys = list(self.oww_model.models.keys())
+                    if model_keys:
+                        self.wake_model_key = model_keys[0]
+                    self.using_custom_model = True
+                    self.display_phrase = self.oww_display_phrase
+                    self.wake_word = self.display_phrase.lower()
+                    print("[Voice] custom wake model loaded")
+                    print(
+                        f"[Voice] openWakeWord CUSTOM ready: phrase='{self.display_phrase}' "
+                        f"(path='{custom_path}', key='{self.wake_model_key}', "
+                        f"threshold={self.wake_threshold:.2f}, framework={framework})"
+                    )
+                    return
+                except Exception as exc:
+                    if not self.fallback_to_bundled:
+                        raise
+                    print(
+                        f"[Voice] Failed loading custom model '{custom_path}' ({exc}); "
+                        f"falling back to bundled '{self.bundled_model_arg}'."
+                    )
+            else:
+                if not self.fallback_to_bundled:
+                    raise FileNotFoundError(f"Custom wake_model_path not found: {custom_path}")
+                print(
+                    f"[Voice] Custom wake_model_path '{custom_path}' not found; "
+                    f"falling back to bundled '{self.bundled_model_arg}'."
+                )
+
+        target = self.bundled_model_arg
+        framework = "tflite" if target.lower().endswith(".tflite") else "onnx"
+        if not target.lower().endswith((".onnx", ".tflite")):
+            models_dir = os.path.join(os.path.dirname(openwakeword.__file__), "resources", "models")
+            expected = os.path.join(models_dir, f"{target}_v0.1.onnx")
+            if not os.path.exists(expected):
+                openwakeword.utils.download_models([target])
+
+        self.oww_model = OpenWakeWordModel(
+            wakeword_models=[target],
+            inference_framework=framework,
+        )
+        self.wake_model_arg = target
+        model_keys = list(self.oww_model.models.keys())
+        if model_keys:
+            self.wake_model_key = model_keys[0]
+        self.display_phrase = self.oww_display_phrase
+        self.wake_word = self.display_phrase.lower()
+        print(
+            f"[Voice] openWakeWord ready: phrase='{self.display_phrase}' "
+            f"(model='{self.wake_model_key}', threshold={self.wake_threshold:.2f}, framework={framework})"
+        )
+
     def setup(self):
-        if not WHISPER_AVAILABLE:
+        if not SD_AVAILABLE:
             return False
-            
+
+        if self.wake_engine == "oww":
+            try:
+                self._load_openwakeword()
+            except Exception as exc:
+                print(f"[Voice Error] Failed to initialize openWakeWord: {exc}")
+                return False
+        elif self.wake_engine == "porcupine":
+            try:
+                self._load_porcupine()
+            except Exception as exc:
+                print(f"[Voice Error] Failed to initialize Porcupine: {exc}")
+                return False
+        elif self.wake_engine == "vosk":
+            try:
+                self._load_vosk()
+            except Exception as exc:
+                print(f"[Voice Error] Failed to initialize Vosk: {exc}")
+                return False
+        elif self.wake_engine == "whisper":
+            print(f"[Voice] Whisper wake spotting mode (chunk={self.whisper_chunk_s:.1f}s, keyword='jarvis').")
+
         print("\nLoading Whisper Neural Voice Model (base.en)...")
         try:
             from faster_whisper import WhisperModel
-            # "base.en" is tiny (140MB) but has ChatGPT-level human accuracy for English
-            # Since you have a GPU, we will run it on CUDA for lightning-fast sub-second transcription!
-            self.model = WhisperModel("base.en", device="cuda", compute_type="float16")
+            try:
+                self.model = WhisperModel("base.en", device="cuda", compute_type="float16")
+            except Exception as cuda_exc:
+                print(f"[Voice] CUDA Whisper load failed ({cuda_exc}); falling back to CPU.")
+                self.model = WhisperModel("base.en", device="cpu", compute_type="int8")
             print("Whisper Model loaded successfully!")
             return True
-        except Exception as e:
-            print(f"Failed to load Whisper model: {e}")
+        except Exception as exc:
+            print(f"Failed to load Whisper model: {exc}")
             return False
+
+    def open_followup_window(self, duration_s=None):
+        """Open an 8 s wake-free follow-up listening window once Jarvis finishes speaking."""
+        dur = self.followup_window_s if duration_s is None else float(duration_s)
+        with self._lock:
+            self._followup_pending_after_tts = dur
+
+    def _is_tts_busy(self):
+        if self.is_tts_busy_fn is None:
+            return False
+        try:
+            return bool(self.is_tts_busy_fn())
+        except Exception:
+            return False
+
+    def _transcribe_audio(self, audio_data):
+        if self.model is None or len(audio_data) == 0:
+            return ""
+        segments, _ = self.model.transcribe(audio_data, language="en")
+        return " ".join(segment.text for segment in segments).strip()
+
+    def _drain_raw_queue(self, max_blocks=None):
+        drained = 0
+        while not self._raw_q.empty():
+            if max_blocks is not None and drained >= max_blocks:
+                break
+            try:
+                self._raw_q.get_nowait()
+                drained += 1
+            except queue.Empty:
+                break
+
+    def _capture_utterance(self, timeout_s=5.0, pre_roll=None, play_beep=True):
+        """
+        Capture one spoken utterance using adaptive VAD.
+        Stops early after 0.6 s of silence following speech, or returns None on timeout.
+        Accepts clips >= 0.6 s.
+        """
+        if play_beep and self.beep_fn is not None:
+            self.beep_fn()
+            # Discard brief beep acoustic bleed (~160 ms = 2 blocks)
+            time.sleep(0.16)
+            self._drain_raw_queue()
+
+        buffer = list(pre_roll) if pre_roll else []
+        speaking = False
+        silence_blocks = 0
+        deadline = time.monotonic() + float(timeout_s)
+        max_utterance_deadline = deadline
+
+        while self.running:
+            now = time.monotonic()
+            limit = max_utterance_deadline if speaking else deadline
+            if now >= limit:
+                break
+            wait_s = min(0.2, max(0.02, limit - now))
+            try:
+                chunk = self._raw_q.get(timeout=wait_s)
+            except queue.Empty:
+                continue
+
+            is_speech, rms, thr, floor = self.vad.process_block(chunk, update_floor=not speaking)
+            if self.debug_wake and (is_speech or (self._debug_counter % 6 == 0)):
+                print(
+                    f"[Command VAD] speech={is_speech} rms={rms:.5f} "
+                    f"floor={floor:.5f} thr={thr:.5f} silence_blocks={silence_blocks}"
+                )
+            self._debug_counter += 1
+
+            if is_speech:
+                if not speaking:
+                    speaking = True
+                    # Give active speaker enough ceiling from speech onset (bounded by 10 s max)
+                    max_utterance_deadline = max(max_utterance_deadline, time.monotonic() + float(timeout_s))
+                silence_blocks = 0
+                buffer.append(chunk)
+            elif speaking:
+                silence_blocks += 1
+                buffer.append(chunk)
+                if silence_blocks >= self.vad.silence_blocks_to_flush:
+                    break
+            else:
+                # Keep 1 block of pre-roll before speech onset
+                if pre_roll is None:
+                    buffer = [chunk]
+
+        if not speaking or not buffer:
+            return None
+
+        audio_data = np.concatenate(buffer).astype(np.float32)
+        if not self.vad.is_clip_valid(audio_data):
+            if self.debug_wake:
+                print(
+                    f"[Command VAD] Dropped clip too short: "
+                    f"{len(audio_data)/self.samplerate:.2f}s (< {self.vad.min_clip_s:.2f}s)"
+                )
+            return None
+        return audio_data
+
+    @staticmethod
+    def _to_pcm16(chunk):
+        """Convert float32 [-1, 1] mono samples into contiguous int16 PCM for openWakeWord."""
+        arr = np.asarray(chunk, dtype=np.float32)
+        return np.clip(arr * 32767.0, -32768, 32767).astype(np.int16)
+
+    def _score_wake_chunk(self, chunk):
+        """Run openWakeWord on an 80 ms float32 chunk (converted to int16) and return float score."""
+        if self.oww_model is None:
+            return 0.0
+        pcm16 = self._to_pcm16(chunk)
+        preds = self.oww_model.predict(pcm16)
+        if not preds:
+            return 0.0
+        if self.wake_model_key in preds:
+            return float(preds[self.wake_model_key])
+        return float(max(preds.values()))
+
+    def _process_porcupine_chunk(self, chunk):
+        """
+        Convert 16 kHz mono audio into contiguous int16 PCM and feed exact
+        porcupine.frame_length slices to pvporcupine. Returns True on keyword hit.
+        """
+        if self.porcupine is None:
+            return False
+        arr = np.asarray(chunk)
+        if arr.dtype == np.int16:
+            pcm16 = np.ascontiguousarray(arr.reshape(-1), dtype=np.int16)
+        else:
+            pcm16 = self._to_pcm16(arr.reshape(-1))
+        if pcm16.size == 0:
+            return False
+
+        buf = (
+            np.concatenate((self._porcupine_pcm_buf, pcm16))
+            if self._porcupine_pcm_buf.size > 0
+            else pcm16
+        )
+        frame_len = int(getattr(self.porcupine, "frame_length", self.porcupine_frame_length))
+        detected = False
+        offset = 0
+        while offset + frame_len <= buf.size:
+            frame = np.ascontiguousarray(buf[offset : offset + frame_len], dtype=np.int16)
+            offset += frame_len
+            if int(self.porcupine.process(frame)) >= 0:
+                detected = True
+                break
+        if detected:
+            self._porcupine_pcm_buf = np.empty(0, dtype=np.int16)
+        else:
+            self._porcupine_pcm_buf = buf[offset:].copy() if offset < buf.size else np.empty(0, dtype=np.int16)
+        return detected
+
+    def _process_vosk_chunk(self, chunk, now_mono=None):
+        """
+        Feed 16 kHz mono audio (float32 or int16) into Vosk KaldiRecognizer and check both
+        partial and final results for 'jarvis' with debounce (default 1.5 s).
+        Returns (triggered: bool, source: str, text: str).
+        """
+        if self.vosk_rec is None:
+            return False, "", ""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        arr = np.asarray(chunk)
+        pcm16 = (
+            np.ascontiguousarray(arr.reshape(-1), dtype=np.int16)
+            if arr.dtype == np.int16
+            else self._to_pcm16(arr.reshape(-1))
+        )
+        if pcm16.size == 0:
+            return False, "", ""
+
+        is_final = bool(self.vosk_rec.AcceptWaveform(pcm16.tobytes()))
+        if is_final:
+            res = json.loads(self.vosk_rec.Result() or "{}")
+            source = "final"
+            text = str(res.get("text") or "").strip()
+            self._last_vosk_partial = ""
+            if self.debug_wake and text:
+                print(f"[Wake Debug] vosk final='{text}'")
+        else:
+            res = json.loads(self.vosk_rec.PartialResult() or "{}")
+            source = "partial"
+            text = str(res.get("partial") or "").strip()
+            if self.debug_wake and text and text != self._last_vosk_partial:
+                print(f"[Wake Debug] vosk partial='{text}'")
+            if text:
+                self._last_vosk_partial = text
+
+        if re.search(r"\bjarvis\b", text.lower()):
+            if (now - self._last_wake_trigger_mono) >= self.vosk_debounce_s:
+                self._last_wake_trigger_mono = now
+                self._last_wake_text = text
+                try:
+                    self.vosk_rec.Reset()
+                except Exception:
+                    pass
+                self._last_vosk_partial = ""
+                return True, source, text
+            if self.debug_wake:
+                print(f"[Wake Debug] vosk debounced {source}='{text}'")
+
+        return False, source, text
+
+    def _process_whisper_chunk(self, chunk, is_speech=True, now_mono=None):
+        """
+        Accumulate 2.0 s continuous 16 kHz chunks and transcribe with Whisper when speech is present.
+        Triggers wake when transcript contains 'jarvis'.
+        """
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return False, ""
+
+        self._whisper_buf.append(arr)
+        self._whisper_buf_samples += int(arr.size)
+        if is_speech:
+            self._whisper_had_speech = True
+
+        target_samples = int(round(self.whisper_chunk_s * self.samplerate))
+        if self._whisper_buf_samples < target_samples:
+            return False, ""
+
+        audio_win = np.concatenate(self._whisper_buf).astype(np.float32)
+        had_speech = self._whisper_had_speech
+        self._whisper_buf = []
+        self._whisper_buf_samples = 0
+        self._whisper_had_speech = False
+
+        if not had_speech and self.vad.compute_rms(audio_win) <= self.vad_min_rms:
+            return False, ""
+
+        transcript = self._transcribe_audio(audio_win)
+        if self.debug_wake and transcript:
+            print(f"[Wake Debug] whisper chunk='{transcript}'")
+        if re.search(r"\bjarvis\b", transcript.lower()):
+            if (now - self._last_wake_trigger_mono) >= self.vosk_debounce_s:
+                self._last_wake_trigger_mono = now
+                self._last_wake_text = transcript
+                return True, transcript
+        return False, transcript
 
     def start_listening_for_wakeword(self, callback):
         if not self.setup():
-            return
+            return False
 
         self.running = True
-        
+
         def listen_thread():
-            print(f"\nWhisper Voice Engine Online. Listening for '{self.wake_word}'...")
-            
-            # Simple VAD (Voice Activity Detection) logic
-            audio_buffer = []
-            is_recording = False
-            silence_frames = 0
-            
-            def audio_callback(indata, frames, time_info, status):
-                if status:
-                    print(status)
-                    
-                # Calculate volume energy
-                volume_norm = np.linalg.norm(indata) * 10
-                
-                # If someone is speaking (lowered threshold so it hears quiet voices)
-                if volume_norm > 0.2:
-                    nonlocal is_recording, silence_frames, audio_buffer
-                    is_recording = True
-                    silence_frames = 0
-                    audio_buffer.append(indata.copy())
-                elif is_recording:
-                    silence_frames += 1
-                    audio_buffer.append(indata.copy())
-                    
-                    # If they stopped speaking for about 0.5 seconds (1 frame of 8000 samples at 16kHz)
-                    if silence_frames >= 1:
-                        audio_data = np.concatenate(audio_buffer).flatten()
-                        audio_buffer = []
-                        is_recording = False
-                        silence_frames = 0
-                        
-                        # Only process if the audio chunk is at least 1 second long
-                        if len(audio_data) > self.samplerate * 1:
-                            self.q.put(audio_data)
+            last_error_spoken = 0.0
+            while self.running:
+                dev, _used_fallback, errors = select_input_device(
+                    preferred=self.microphone,
+                    samplerate=self.samplerate,
+                    blocksize=self.blocksize,
+                    verbose=True,
+                )
+                if dev is None:
+                    err_summary = "; ".join(f"[{idx}] {name}: {e}" for idx, name, e in errors) or "No input devices"
+                    print(f"[Voice Error] Microphone not available: {err_summary}")
+                    if self.on_mic_error is not None and (time.monotonic() - last_error_spoken > 15.0):
+                        try:
+                            self.on_mic_error(err_summary)
+                        except Exception:
+                            pass
+                        last_error_spoken = time.monotonic()
+                    time.sleep(5.0)
+                    continue
 
-            with sd.InputStream(samplerate=self.samplerate, blocksize=8000, 
-                              device=None, dtype='float32', channels=1, 
-                              callback=audio_callback):
-                
-                while self.running:
+                self.selected_device = dev
+                self._drain_raw_queue()
+                self._reset_wake_detector()
+
+                pending_samples = np.empty(0, dtype=np.float32)
+
+                def audio_callback(indata, frames, time_info, status):
+                    nonlocal pending_samples
+                    if status:
+                        print(f"[Voice Audio Status]: {status}")
+                    if not self.running:
+                        return
+                    mono = indata[:, 0].copy() if indata.ndim > 1 else indata.flatten().copy()
+                    if len(mono) == self.blocksize and pending_samples.size == 0:
+                        self._raw_q.put(mono)
+                        return
+                    pending_samples = np.concatenate((pending_samples, mono))
+                    while len(pending_samples) >= self.blocksize:
+                        self._raw_q.put(pending_samples[: self.blocksize].copy())
+                        pending_samples = pending_samples[self.blocksize :]
+
+                try:
+                    with sd.InputStream(
+                        samplerate=self.samplerate,
+                        blocksize=self.blocksize,
+                        device=dev["index"],
+                        dtype="float32",
+                        channels=1,
+                        callback=audio_callback,
+                    ) as stream:
+                        engine_label = {
+                            "vosk": "Vosk",
+                            "porcupine": "Porcupine",
+                            "oww": "openWakeWord",
+                            "whisper": "Whisper",
+                        }.get(self.wake_engine, self.wake_engine)
+                        if self.wake_engine == "vosk":
+                            extra = f"grammar={self.vosk_grammar} debounce={self.vosk_debounce_s:.2f}s"
+                        elif self.wake_engine == "porcupine":
+                            extra = f"frame_length={self.porcupine_frame_length} sens={self.porcupine_sensitivity:.2f}"
+                        elif self.wake_engine == "whisper":
+                            extra = f"chunk={self.whisper_chunk_s:.1f}s"
+                        else:
+                            extra = f"model={self.wake_model_key} thr={self.wake_threshold:.2f}"
+                        print(
+                            f"\n{engine_label} Engine Online on [{dev['index']}] {dev['name']} "
+                            f"(sr={stream.samplerate:.0f}Hz ch={stream.channels} block={stream.blocksize} dtype={stream.dtype} {extra}). "
+                            f"Listening for '{self.display_phrase}'..."
+                        )
+                        win_start = time.monotonic()
+                        win_peak_score = 0.0
+                        win_peak_rms = 0.0
+                        win_chunks = 0
+                        logged_speech_pcm = False
+                        was_speech = False
+                        last_speech_time = None
+                        speech_end_time = None
+
+                        while self.running:
+                            # Activate pending wake-free follow-up window once TTS stops speaking
+                            pending_dur = 0.0
+                            with self._lock:
+                                if self._followup_pending_after_tts > 0.0 and not self._is_tts_busy():
+                                    pending_dur = self._followup_pending_after_tts
+                                    self._followup_pending_after_tts = 0.0
+
+                            if pending_dur > 0.0:
+                                print(f"[Voice] Follow-up window active ({pending_dur:.0f}s, no wake word needed)...")
+                                self._drain_raw_queue()
+                                followup_audio = self._capture_utterance(
+                                    timeout_s=pending_dur,
+                                    play_beep=True,
+                                )
+                                if followup_audio is not None:
+                                    text = self._transcribe_audio(followup_audio)
+                                    print(f"[Whisper Follow-up]: {text!r}")
+                                    if text:
+                                        if self.clear_tts_fn is not None:
+                                            self.clear_tts_fn()
+                                        callback(text)
+                                else:
+                                    print("[Voice] Follow-up window ended; returning to wake-word mode.")
+                                self._reset_wake_detector()
+                                self._drain_raw_queue()
+                                win_start = time.monotonic()
+                                win_peak_score = 0.0
+                                win_peak_rms = 0.0
+                                win_chunks = 0
+                                was_speech = False
+                                last_speech_time = None
+                                speech_end_time = None
+                                continue
+
+                            try:
+                                chunk = self._raw_q.get(timeout=0.2)
+                            except queue.Empty:
+                                continue
+
+                            is_speech, rms, thr, floor = self.vad.process_block(chunk, update_floor=True)
+                            now = time.monotonic()
+                            if is_speech:
+                                was_speech = True
+                                last_speech_time = now
+                                speech_end_time = None
+                            elif was_speech:
+                                was_speech = False
+                                speech_end_time = now
+
+                            self._debug_counter += 1
+                            win_peak_rms = max(win_peak_rms, float(rms))
+                            win_chunks += 1
+
+                            triggered = False
+                            score = 0.0
+                            wake_detail = ""
+                            if self.wake_engine == "vosk":
+                                triggered, vosk_src, vosk_txt = self._process_vosk_chunk(chunk, now_mono=now)
+                                if triggered:
+                                    wake_detail = f"vosk {vosk_src}='{vosk_txt}'"
+                            elif self.wake_engine == "porcupine":
+                                triggered = self._process_porcupine_chunk(chunk)
+                                wake_detail = f"porcupine sens={self.porcupine_sensitivity:.2f}"
+                                if self.debug_wake and is_speech and not logged_speech_pcm:
+                                    pcm_dbg = self._to_pcm16(chunk)
+                                    print(
+                                        f"[Wake Debug] Speech int16 to Porcupine (frame_length={self.porcupine_frame_length}): "
+                                        f"dtype={pcm_dbg.dtype} min={int(pcm_dbg.min())} max={int(pcm_dbg.max())} "
+                                        f"rms={rms:.5f} (sr={stream.samplerate:.0f}Hz ch={stream.channels})"
+                                    )
+                                    logged_speech_pcm = True
+                            elif self.wake_engine == "whisper":
+                                triggered, w_txt = self._process_whisper_chunk(chunk, is_speech=is_speech, now_mono=now)
+                                if triggered:
+                                    wake_detail = f"whisper='{w_txt}'"
+                            else:
+                                score = self._score_wake_chunk(chunk)
+                                win_peak_score = max(win_peak_score, float(score))
+                                wake_detail = f"oww score={score:.3f}"
+
+                                if self.debug_wake and is_speech and not logged_speech_pcm:
+                                    pcm_dbg = self._to_pcm16(chunk)
+                                    print(
+                                        f"[Wake Debug] Speech frame to predict(): dtype={pcm_dbg.dtype} "
+                                        f"shape={pcm_dbg.shape} min={int(pcm_dbg.min())} max={int(pcm_dbg.max())} "
+                                        f"rms={rms:.5f} (sr={stream.samplerate:.0f}Hz ch={stream.channels})"
+                                    )
+                                    logged_speech_pcm = True
+
+                                if self.debug_wake and (now - win_start >= 1.0):
+                                    print(
+                                        f"[Wake Debug 1s] model={self.wake_model_key} "
+                                        f"peak_score={win_peak_score:.3f} (thr={self.wake_threshold:.2f}) | "
+                                        f"peak_rms={win_peak_rms:.5f} floor={floor:.5f} vad_thr={thr:.5f} chunks={win_chunks}"
+                                    )
+                                    win_start = now
+                                    win_peak_score = 0.0
+                                    win_peak_rms = 0.0
+                                    win_chunks = 0
+
+                                triggered = score > self.wake_threshold
+
+                            if triggered:
+                                ref_end = speech_end_time if speech_end_time is not None else last_speech_time
+                                done_ts = time.monotonic()
+                                delay_ms = (
+                                    max(0.0, (done_ts - ref_end) * 1000.0)
+                                    if (ref_end is not None and (done_ts - ref_end) <= 5.0)
+                                    else 0.0
+                                )
+                                self.last_wake_delay_ms = delay_ms
+                                print(f"[Wake Detected] '{self.display_phrase}' ({wake_detail})")
+                                if self.debug_wake:
+                                    print(
+                                        f"[Wake Debug] engine={self.wake_engine} "
+                                        f"end_of_speech_to_wake={delay_ms:.1f} ms"
+                                    )
+                                self._reset_wake_detector()
+                                if self.clear_tts_fn is not None:
+                                    try:
+                                        self.clear_tts_fn()
+                                    except Exception:
+                                        pass
+                                cmd_audio = self._capture_utterance(
+                                    timeout_s=self.command_timeout_s,
+                                    play_beep=True,
+                                )
+                                cmd_text = self._transcribe_audio(cmd_audio) if cmd_audio is not None else ""
+                                if cmd_text:
+                                    print(f"[Whisper Command]: {cmd_text!r}")
+                                    callback(cmd_text)
+                                else:
+                                    print("[Voice] Empty command or silence after wake trigger.")
+                                    if self.on_empty_command is not None:
+                                        try:
+                                            self.on_empty_command()
+                                        except Exception:
+                                            pass
+                                self._reset_wake_detector()
+                                self._drain_raw_queue()
+                                win_start = time.monotonic()
+                                win_peak_score = 0.0
+                                win_peak_rms = 0.0
+                                win_chunks = 0
+                                was_speech = False
+                                last_speech_time = None
+                                speech_end_time = None
+
+                except Exception as exc:
+                    print(f"[Voice Error] Stream failed on [{dev['index']}] {dev['name']}: {exc}")
+                    if self.on_mic_error is not None and (time.monotonic() - last_error_spoken > 15.0):
+                        try:
+                            self.on_mic_error(str(exc))
+                        except Exception:
+                            pass
+                        last_error_spoken = time.monotonic()
+                    time.sleep(5.0)
+
+        def _thread_runner():
+            try:
+                listen_thread()
+            finally:
+                if self.porcupine is not None:
                     try:
-                        # Grab completed sentences from the VAD queue
-                        audio_data = self.q.get(timeout=1.0)
-                        
-                        # Transcribe perfectly using Whisper
-                        segments, _ = self.model.transcribe(audio_data, language="en")
-                        text = " ".join([segment.text for segment in segments]).strip()
-                        
-                        if text:
-                            print(f"[Whisper Heard]: {text}")
-                            
-                            if self.wake_word in text.lower():
-                                callback(text)
-                                
-                    except queue.Empty:
+                        self.porcupine.delete()
+                    except Exception:
                         pass
-                                
-        threading.Thread(target=listen_thread, daemon=True).start()
+                    self.porcupine = None
 
-    def listen_for_command(self, timeout=5):
-        """
-        Since Whisper buffers by silence inherently, we can just grab the next sentence 
-        from the queue. We wait up to `timeout` seconds for the user to speak.
-        """
-        if not self.running: 
+        self._listen_thread = threading.Thread(target=_thread_runner, daemon=True)
+        self._listen_thread.start()
+        return True
+
+    def listen_for_command(self, timeout=5.0):
+        """Capture and transcribe a single command with adaptive VAD and 0.6 s early-stop."""
+        if not self.running:
             return ""
-            
+
         print("\nListening for your command...")
-        
-        # Clear old audio in queue
-        while not self.q.empty():
-            self.q.get_nowait()
-            
-        try:
-            audio_data = self.q.get(timeout=timeout)
-            segments, _ = self.model.transcribe(audio_data, language="en")
-            text = " ".join([segment.text for segment in segments]).strip()
-            return text
-        except queue.Empty:
+        self._drain_raw_queue()
+        audio_data = self._capture_utterance(timeout_s=timeout, play_beep=False)
+        if audio_data is None:
             print("No command heard.")
             return ""
+        text = self._transcribe_audio(audio_data)
+        return text
+
+    def stop(self):
+        self.running = False
+        listen_t = getattr(self, "_listen_thread", None)
+        if listen_t is not None and listen_t.is_alive() and threading.current_thread() is not listen_t:
+            listen_t.join(timeout=1.5)
+        if self.porcupine is not None:
+            try:
+                self.porcupine.delete()
+            except Exception:
+                pass
+            self.porcupine = None

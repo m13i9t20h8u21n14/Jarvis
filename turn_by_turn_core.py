@@ -1,0 +1,863 @@
+"""
+Shared pure-Python / NumPy turn-by-turn campus navigation logic.
+Imports cleanly on both laptop (assistant.py) and Android Termux (phone/nav_phone.py)
+without requiring shapely, pyproj, osmnx, torch, or OpenCV.
+"""
+
+import csv
+import glob
+import json
+import math
+import os
+import re
+import time
+from datetime import datetime
+
+try:
+    from rapidfuzz import fuzz as _rapidfuzz
+except ImportError:
+    _rapidfuzz = None
+from difflib import SequenceMatcher
+
+
+NAV_LOG_HEADERS = ["timestamp", "lat", "lon", "accuracy", "speed", "event_type", "spoken_text", "session_id"]
+
+MIN_STEP_LENGTH_M = 0.5
+MAX_STEP_LENGTH_M = 1.0
+DEFAULT_STEP_LENGTH_M = 0.75
+MAX_FIX_AGE_SEC = 10.0
+MAX_FIX_ACCURACY_M = 25.0
+GEOFENCE_START_SHRINK_M = 10.0
+GEOFENCE_STOP_EXPAND_M = 15.0
+GEOFENCE_CLIP_BUFFER_M = 5.0
+GEOFENCE_STOP_CONSECUTIVE_FIXES = 3
+LAST_LEG_WARN_M = 60.0
+
+
+def haversine_m(lat1, lon1, lat2, lon2):
+    """Great-circle distance in meters between two WGS84 points."""
+    r = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    delta_phi = math.radians(lat2 - lat1)
+    delta_lambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(delta_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda / 2.0) ** 2
+    )
+    return r * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def bearing_deg(lat1, lon1, lat2, lon2):
+    """Compass bearing in degrees [0, 360) from (lat1, lon1) to (lat2, lon2)."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def meters_per_deg(ref_lat):
+    """Local WGS84 meters-per-degree scaling factors at ref_lat."""
+    lat_r = math.radians(ref_lat)
+    m_lat = 111132.954 - 559.822 * math.cos(2.0 * lat_r) + 1.175 * math.cos(4.0 * lat_r)
+    m_lon = 111412.84 * math.cos(lat_r) - 93.5 * math.cos(3.0 * lat_r)
+    return m_lat, m_lon
+
+
+def compute_calibrated_step_length(start_lat, start_lon, end_lat, end_lon, num_steps=20):
+    """Compute step_length = GPS distance / num_steps; return float or None if outside [0.5, 1.0] m."""
+    dist_m = haversine_m(start_lat, start_lon, end_lat, end_lon)
+    step_len = dist_m / float(num_steps)
+    if MIN_STEP_LENGTH_M <= step_len <= MAX_STEP_LENGTH_M:
+        return round(step_len, 4)
+    return None
+
+
+def get_relative_direction(heading_bearing, target_bearing):
+    """Return natural pedestrian direction ('straight ahead', 'to your left', 'to your right', 'behind you')."""
+    delta = (target_bearing - heading_bearing + 180.0) % 360.0 - 180.0
+    if -30.0 <= delta <= 30.0:
+        return "straight ahead"
+    if -150.0 <= delta < -30.0:
+        return "to your left"
+    if 30.0 < delta <= 150.0:
+        return "to your right"
+    return "behind you"
+
+
+def _fuzzy_ratio(a, b):
+    if _rapidfuzz is not None:
+        return float(_rapidfuzz.ratio(a, b))
+    return 100.0 * SequenceMatcher(None, a, b).ratio()
+
+
+def _fuzzy_wratio(a, b):
+    if _rapidfuzz is not None:
+        return float(_rapidfuzz.WRatio(a, b))
+    if a in b or b in a:
+        return 90.0
+    return 100.0 * SequenceMatcher(None, a, b).ratio()
+
+
+def normalize_spoken_name(name):
+    """Normalize ALL-CAPS or lowercase OSM names into natural Title Case."""
+    if not name:
+        return ""
+    s = " ".join(str(name).strip().split())
+    if s.isupper() or s.islower():
+        return s.title()
+    return s
+
+
+def format_road_name(raw_name):
+    """Return clean Title-Cased road name, or None for unnamed/empty segments."""
+    if not raw_name:
+        return None
+    if isinstance(raw_name, list):
+        raw_name = raw_name[0] if raw_name else ""
+    s = " ".join(str(raw_name).strip().split())
+    if not s or s.lower() == "unnamed":
+        return None
+    if s.isupper() or s.islower():
+        return s.title()
+    return s
+
+
+def classify_manoeuvre(delta_deg):
+    """
+    Classify bearing change delta_deg in [-180, 180]:
+    < 30 deg -> None (straight), 30..150 -> turn left/right, > 150 -> U-turn.
+    """
+    if abs(delta_deg) < 30.0:
+        return None
+    if abs(delta_deg) > 150.0:
+        return "make a U-turn"
+    return "turn right" if delta_deg > 0 else "turn left"
+
+
+class PolylineProjector:
+    """
+    Pure-Python tangent-plane polyline projector (uses numpy if installed, pure Python otherwise).
+    Computes cross-track distance and along-route progress in meters without shapely or pyproj.
+    """
+
+    def __init__(self, polyline_coords):
+        self.coords = [(float(lat), float(lon)) for lat, lon in polyline_coords]
+        if self.coords:
+            self.ref_lat = sum(c[0] for c in self.coords) / len(self.coords)
+            self.ref_lon = sum(c[1] for c in self.coords) / len(self.coords)
+        else:
+            self.ref_lat, self.ref_lon = 13.3215, 77.1482
+        self.m_lat, self.m_lon = meters_per_deg(self.ref_lat)
+        self.pts_xy = [self._to_xy(lat, lon) for lat, lon in self.coords]
+        self.seg_cum_m = [0.0]
+        for (ax, ay), (bx, by) in zip(self.pts_xy[:-1], self.pts_xy[1:]):
+            self.seg_cum_m.append(self.seg_cum_m[-1] + math.hypot(bx - ax, by - ay))
+
+    def _to_xy(self, lat, lon):
+        return (lon - self.ref_lon) * self.m_lon, (lat - self.ref_lat) * self.m_lat
+
+    def project(self, lat, lon):
+        """Return (cross_track_m, progress_m) for (lat, lon) onto the route polyline."""
+        if not self.pts_xy:
+            return 0.0, 0.0
+        px, py = self._to_xy(float(lat), float(lon))
+        if len(self.pts_xy) == 1:
+            ax, ay = self.pts_xy[0]
+            return math.hypot(px - ax, py - ay), 0.0
+
+        best_d2 = float("inf")
+        best_prog = 0.0
+        for idx in range(len(self.pts_xy) - 1):
+            ax, ay = self.pts_xy[idx]
+            bx, by = self.pts_xy[idx + 1]
+            dx = bx - ax
+            dy = by - ay
+            len2 = dx * dx + dy * dy
+            if len2 <= 1e-12:
+                t = 0.0
+                cx, cy = ax, ay
+            else:
+                t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len2))
+                cx = ax + t * dx
+                cy = ay + t * dy
+            d2 = (px - cx) ** 2 + (py - cy) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_prog = self.seg_cum_m[idx] + t * math.sqrt(len2)
+        return math.sqrt(best_d2), best_prog
+
+
+def load_destinations(destinations_path="destinations.json", route_optimizer=None):
+    """
+    Load curated destination aliases and resolve lat/lon/is_water against the loaded campus router.
+    Accepts either destinations.json OR campus_graph.json (if destinations already contain coords).
+    """
+    entries = []
+    if destinations_path and os.path.exists(destinations_path):
+        with open(destinations_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entries = data.get("destinations", [])
+    elif route_optimizer is not None and hasattr(route_optimizer, "get_destination_entries"):
+        entries = route_optimizer.get_destination_entries()
+
+    ro_targets = {}
+    if route_optimizer is not None:
+        ro_targets = {
+            **getattr(route_optimizer, "landmarks", {}),
+            **(getattr(route_optimizer, "destinations", {}) or {}),
+        }
+
+    destinations = []
+    for entry in entries:
+        osm_name = entry.get("osm_name") or entry.get("name") or ""
+        spoken_name = normalize_spoken_name(entry.get("spoken_name") or osm_name)
+        aliases = [str(a).lower().strip() for a in entry.get("aliases", []) if str(a).strip()]
+        if spoken_name.lower() not in aliases:
+            aliases.append(spoken_name.lower())
+
+        info = ro_targets.get(osm_name)
+        if info is None and osm_name:
+            for k, v in ro_targets.items():
+                if k.lower() == osm_name.lower():
+                    info = v
+                    break
+
+        lat = entry.get("lat")
+        lon = entry.get("lon")
+        has_entrance = entry.get("has_entrance", False)
+        is_water = entry.get("is_water", False) or (entry.get("natural") == "water") or (entry.get("type") == "water")
+        if info is not None:
+            lat = info.get("lat", lat)
+            lon = info.get("lon", lon)
+            has_entrance = info.get("has_entrance", has_entrance)
+            is_water = is_water or info.get("is_water", False)
+
+        destinations.append({
+            "osm_name": osm_name,
+            "spoken_name": spoken_name,
+            "type": entry.get("type", "building"),
+            "is_water": bool(is_water),
+            "aliases": aliases,
+            "lat": float(lat) if lat is not None else None,
+            "lon": float(lon) if lon is not None else None,
+            "has_entrance": bool(has_entrance),
+        })
+    return destinations
+
+
+def match_destination(query, destinations, threshold=70.0, ambiguity_margin=5.0):
+    """
+    Fuzzy match a spoken query against destinations + aliases.
+    Returns:
+      - ('match', dest_dict)
+      - ('ambiguous', (dest_a, dest_b))
+      - ('none', None)
+    """
+    q = " ".join(str(query).lower().strip().split())
+    if not q or not destinations:
+        return "none", None
+
+    scored = []
+    for dest in destinations:
+        candidates = [dest["spoken_name"].lower(), dest["osm_name"].lower()] + list(dest["aliases"])
+        best_score = 0.0
+        for cand in candidates:
+            if not cand:
+                continue
+            if q == cand:
+                best_score = 100.0
+                break
+            score = max(_fuzzy_ratio(q, cand), _fuzzy_wratio(q, cand))
+            if cand in q and len(cand) >= 4:
+                score = max(score, 85.0)
+            best_score = max(best_score, float(score))
+        scored.append((best_score, dest))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top_score, top_dest = scored[0]
+    if top_score < threshold:
+        return "none", None
+
+    if len(scored) > 1 and top_score < 99.5:
+        second_score, second_dest = scored[1]
+        if second_score >= threshold and (top_score - second_score) <= ambiguity_margin:
+            return "ambiguous", (top_dest, second_dest)
+
+    if q in ("gadduge", "gaddige", "gaddugay"):
+        gadduges = [d for _s, d in scored if "gadduge" in d["spoken_name"].lower()]
+        if len(gadduges) >= 2:
+            return "ambiguous", (gadduges[0], gadduges[1])
+
+    if len(scored) > 1 and scored[1][0] >= threshold and (top_score - scored[1][0]) <= ambiguity_margin and top_score < 100.0:
+        return "ambiguous", (scored[0][1], scored[1][1])
+
+    return "match", scored[0][1]
+
+
+class NavLogger:
+    """Session-rotated CSV navigation logger writing logs/nav_log.csv."""
+
+    DEFAULT_LOG_PATH = os.path.join("logs", "nav_log.csv")
+    MAX_ROTATED_FILES = 20
+
+    def __init__(self, log_path=None, max_rotated=MAX_ROTATED_FILES, rotate=True, session_id=None):
+        self.log_path = log_path or self.DEFAULT_LOG_PATH
+        self.max_rotated = int(max_rotated)
+        self.rotate = bool(rotate)
+        self.session_id = session_id or datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        parent = os.path.dirname(os.path.abspath(self.log_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        if self.rotate:
+            self._rotate_existing()
+
+        if not self.rotate and self._has_data_rows(self.log_path):
+            return
+
+        with open(self.log_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(NAV_LOG_HEADERS)
+
+    @staticmethod
+    def _has_data_rows(path):
+        """Return True if path exists and contains at least one non-empty row after the header."""
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return False
+        try:
+            with open(path, "r", newline="", encoding="utf-8") as f:
+                rows = [r for r in csv.reader(f) if any(cell.strip() for cell in r)]
+            return len(rows) > 1
+        except OSError:
+            return False
+
+    @staticmethod
+    def _rotated_sort_key(path, stem_name, ext):
+        """Order rotated files chronologically even when timestamps tie."""
+        name = os.path.basename(path)
+        prefix = f"{stem_name}_"
+        ts_val = ""
+        suffix_idx = 0
+        if name.startswith(prefix) and name.endswith(ext):
+            middle = name[len(prefix):len(name) - len(ext)] if ext else name[len(prefix):]
+            m = re.match(r"^(\d{8}_\d{6})(?:_(\d+))?$", middle)
+            if m:
+                ts_val = m.group(1)
+                suffix_idx = int(m.group(2)) if m.group(2) else 0
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0.0
+        return (ts_val, suffix_idx, mtime, name)
+
+    def _prune_rotated(self):
+        if self.max_rotated < 0:
+            return
+        stem, ext = os.path.splitext(self.log_path)
+        stem_name = os.path.basename(stem)
+        candidates = glob.glob(f"{glob.escape(stem)}_*{ext}")
+        candidates.sort(key=lambda p: self._rotated_sort_key(p, stem_name, ext), reverse=True)
+        for stale in candidates[self.max_rotated:]:
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+
+    def _rotate_existing(self):
+        if not self._has_data_rows(self.log_path):
+            return
+        stem, ext = os.path.splitext(self.log_path)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        rotated = f"{stem}_{ts}{ext}"
+        idx = 1
+        while os.path.exists(rotated):
+            rotated = f"{stem}_{ts}_{idx}{ext}"
+            idx += 1
+        os.replace(self.log_path, rotated)
+        self._prune_rotated()
+
+    def log(self, event_type, spoken_text, loc=None, timestamp=None):
+        ts_str = timestamp or datetime.now().isoformat(timespec="milliseconds")
+        lat = lon = acc = spd = ""
+        if loc is not None:
+            fix = loc.fix if hasattr(loc, "fix") else (loc if isinstance(loc, dict) else loc[0])
+            if isinstance(fix, dict):
+                lat = fix.get("lat", "")
+                lon = fix.get("lon", "")
+                acc = fix.get("accuracy", "")
+                spd = fix.get("speed", "")
+        with open(self.log_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([ts_str, lat, lon, acc, spd, event_type, spoken_text, self.session_id])
+
+
+class TurnByTurnNavigator:
+    """
+    Campus voice-guided turn-by-turn navigation state machine.
+    Shared by both laptop assistant (assistant.py) and Android phone mode (phone/nav_phone.py).
+    """
+
+    OFF_ROUTE_DIST_M = 15.0
+    OFF_ROUTE_CONSECUTIVE = 3
+    ARRIVAL_RADIUS_M = 5.0
+    PRE_TURN_MIN_STEPS = 5.0
+    PRE_TURN_MAX_STEPS = 22.0
+    NOW_TURN_MAX_STEPS = 4.5
+    STRAIGHT_INTERVAL_STEPS = 40.0
+    STATIONARY_TIMEOUT_SEC = 20.0
+    STATIONARY_MOVE_THRESHOLD_M = 2.5
+    MIN_NAV_SPEECH_INTERVAL_SEC = 4.0
+
+    def __init__(
+        self,
+        route_optimizer,
+        step_length=DEFAULT_STEP_LENGTH_M,
+        destinations_path="destinations.json",
+        log_path=os.path.join("logs", "nav_log.csv"),
+    ):
+        self.ro = route_optimizer
+        self.step_length = float(step_length) if step_length else DEFAULT_STEP_LENGTH_M
+        self.destinations = load_destinations(destinations_path, route_optimizer=self.ro)
+        self.logger = NavLogger(log_path=log_path)
+
+        self.active = False
+        self.current_dest = None
+        self.route_details = None
+        self.route_line_proj = None
+        self.total_road_m = 0.0
+        self.turn_events = []
+        self.next_turn_idx = 0
+
+        self.current_heading = None
+        self.last_instruction = None
+        self.pending_instruction = None
+        self.pending_repeat_after_hazard = False
+        self.last_nav_speak_time = -999.0
+        self.last_straight_m = 0.0
+        self.last_leg_spoken = False
+        self.off_route_streak = 0
+        self._last_fix_key = None
+
+        self.anchor_pos = None
+        self.anchor_time = None
+        self.stationary_repeated = False
+        self.pending_disambiguation = None
+
+    @staticmethod
+    def _extract_fix(loc):
+        if loc is None:
+            return None, None
+        if isinstance(loc, dict):
+            return loc, loc.get("age", 0.0)
+        if hasattr(loc, "fix") and hasattr(loc, "age"):
+            return loc.fix, loc.age
+        if isinstance(loc, (tuple, list)) and len(loc) == 2 and isinstance(loc[0], dict):
+            return loc[0], loc[1]
+        return None, None
+
+    def _build_turn_events(self, route_details):
+        segments = route_details.get("segments", [])
+        events = []
+        cum_dist = 0.0
+        for i in range(len(segments) - 1):
+            seg_in = segments[i]
+            seg_out = segments[i + 1]
+            cum_dist += float(seg_in["length_m"])
+            b_in = seg_in.get("exit_bearing", seg_in["bearing"])
+            b_out = seg_out.get("entry_bearing", seg_out["bearing"])
+            delta = (b_out - b_in + 180.0) % 360.0 - 180.0
+            manoeuvre = classify_manoeuvre(delta)
+            if manoeuvre is None:
+                continue
+            onto_name = format_road_name(seg_out.get("name"))
+            action = f"{manoeuvre} onto {onto_name}" if onto_name else manoeuvre
+            action_cap = action[0].upper() + action[1:]
+            events.append({
+                "node_idx": i + 1,
+                "dist_m": cum_dist,
+                "manoeuvre": manoeuvre,
+                "onto_name": onto_name,
+                "action": action,
+                "action_cap": action_cap,
+                "warned_20": False,
+                "warned_now": False,
+            })
+        return events
+
+    def _plan_route(self, lat, lon, dest):
+        details = self.ro.calculate_route_details(
+            lat,
+            lon,
+            dest["osm_name"],
+            step_length=self.step_length,
+            target_coords=(dest["lat"], dest["lon"]),
+            spoken_name=dest["spoken_name"],
+            user_heading=self.current_heading,
+            is_water=dest.get("is_water", False),
+        )
+        if details is None:
+            return False
+
+        self.route_details = details
+        self.total_road_m = float(details["road_distance_m"])
+        poly_pts = details.get("polyline_coords") or [
+            (details["network_end_lat"], details["network_end_lon"])
+        ]
+        self.route_line_proj = PolylineProjector(poly_pts)
+        self.turn_events = self._build_turn_events(details)
+        self.next_turn_idx = 0
+        self.last_straight_m = 0.0
+        self.last_leg_spoken = False
+        self.off_route_streak = 0
+        return True
+
+    def start_route(self, dest, loc, now=None):
+        """Start campus turn-by-turn navigation to resolved destination."""
+        valid, err = self.ro.validate_gps_fix(loc)
+        if not valid:
+            return False, [err]
+
+        fix, _age = self._extract_fix(loc)
+        lat = float(fix["lat"])
+        lon = float(fix["lon"])
+        if not self.ro.is_inside_start_geofence(lat, lon):
+            return False, ["Navigation is only available inside Siddaganga Mutt."]
+
+        if fix.get("speed") is not None and float(fix["speed"]) > 0.5 and fix.get("bearing") is not None:
+            self.current_heading = float(fix["bearing"]) % 360.0
+
+        if not self._plan_route(lat, lon, dest):
+            return False, ["I don't know that place."]
+
+        now_ts = time.time() if now is None else float(now)
+        self.active = True
+        self.ro.nav_active = True
+        self.ro.outside_streak = 0
+        self.ro._last_checked_fix_key = (fix.get("received_at"), fix.get("phone_time"))
+        self.current_dest = dest
+        self.anchor_pos = (lat, lon)
+        self.anchor_time = now_ts
+        self.stationary_repeated = False
+        self.pending_repeat_after_hazard = False
+        self._last_fix_key = (fix.get("received_at"), fix.get("phone_time"))
+
+        total_m = self.total_road_m + float(self.route_details["last_leg_m"])
+        total_steps = max(1, int(round(total_m / self.step_length)))
+        start_msg = f"{dest['spoken_name']}. {total_steps} steps. Starting."
+        self.last_instruction = start_msg
+        self.pending_instruction = start_msg
+        self.last_nav_speak_time = now_ts
+        self.logger.log("instruction", start_msg, loc=loc)
+        return True, [start_msg]
+
+    def stop(self):
+        self.active = False
+        self.ro.stop_navigation()
+        self.current_dest = None
+        self.route_details = None
+        self.route_line_proj = None
+        self.turn_events = []
+        self.pending_repeat_after_hazard = False
+
+    def handle_command(self, text, loc=None, now=None):
+        """
+        Parse local navigation voice/text command before Gemini.
+        Returns (handled: bool, spoken_messages: list[str]).
+        """
+        q = " ".join(str(text).lower().strip().split())
+        if not q:
+            return False, []
+
+        # 0. Disambiguation reply ("Did you mean A or B?")
+        if self.pending_disambiguation is not None:
+            cand_a, cand_b = self.pending_disambiguation
+            self.pending_disambiguation = None
+            status, match = match_destination(q, [cand_a, cand_b], threshold=70.0, ambiguity_margin=5.0)
+            if status == "match" and match is not None:
+                self.logger.log("command", text, loc=loc)
+                _ok, msgs = self.start_route(match, loc, now=now)
+                return True, msgs
+            if "first" in q:
+                self.logger.log("command", text, loc=loc)
+                _ok, msgs = self.start_route(cand_a, loc, now=now)
+                return True, msgs
+            if "second" in q:
+                self.logger.log("command", text, loc=loc)
+                _ok, msgs = self.start_route(cand_b, loc, now=now)
+                return True, msgs
+
+        # 1. Stop navigation
+        if re.search(r"\bstop\s+navigation\b", q):
+            self.logger.log("command", text, loc=loc)
+            self.stop()
+            msg = "Navigation stopped."
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
+
+        # 2. Repeat last instruction
+        if re.search(r"\brepeat(\s+(that|the\s+instruction|last\s+instruction|instruction|please))?\b", q):
+            self.logger.log("command", text, loc=loc)
+            msg = self.last_instruction if (self.active and self.last_instruction) else "No active navigation."
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
+
+        # 3. List places
+        if re.search(r"\blist\s+places\b", q):
+            self.logger.log("command", text, loc=loc)
+            names = ", ".join(d["spoken_name"] for d in self.destinations)
+            msg = f"Campus destinations are: {names}."
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
+
+        # 4. Where am I
+        if re.search(r"\bwhere\s+am\s+i\b", q):
+            self.logger.log("command", text, loc=loc)
+            valid, err = self.ro.validate_gps_fix(loc)
+            if not valid:
+                return True, [err]
+            fix, _age = self._extract_fix(loc)
+            lat, lon = float(fix["lat"]), float(fix["lon"])
+            nearest = min(
+                self.destinations,
+                key=lambda d: haversine_m(lat, lon, d["lat"], d["lon"]),
+            )
+            dist_m = haversine_m(lat, lon, nearest["lat"], nearest["lon"])
+            steps = max(0, int(round(dist_m / self.step_length)))
+            step_word = "step" if steps == 1 else "steps"
+            msg = f"You are {steps} {step_word} from {nearest['spoken_name']}."
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
+
+        # 5. Explicit destination navigation commands only (do not hijack "find ..." or general questions)
+        nav_match = re.search(
+            r"\b(take\s+me\s+to|go\s+to|navigate\s+to|guide\s+me\s+to)\s+(the\s+)?(.+)",
+            q,
+        )
+        if nav_match:
+            self.logger.log("command", text, loc=loc)
+            query_place = nav_match.group(3).strip(".?! ")
+            status, match = match_destination(query_place, self.destinations)
+            if status == "none":
+                msg = "I don't know that place."
+                self.logger.log("instruction", msg, loc=loc)
+                return True, [msg]
+            if status == "ambiguous":
+                cand_a, cand_b = match
+                self.pending_disambiguation = (cand_a, cand_b)
+                msg = f"Did you mean {cand_a['spoken_name']} or {cand_b['spoken_name']}?"
+                self.logger.log("instruction", msg, loc=loc)
+                return True, [msg]
+
+            _ok, msgs = self.start_route(match, loc, now=now)
+            return True, msgs
+
+        return False, []
+
+    def on_hazard_spoken(self, hazard_text, loc=None):
+        """Log a spoken hazard and mark active navigation to repeat pending instruction afterwards."""
+        self.logger.log("hazard", hazard_text, loc=loc)
+        if self.active and (self.pending_instruction or self.last_instruction):
+            self.pending_repeat_after_hazard = True
+
+    def update(self, loc, now=None, hazard_active=False):
+        """
+        Advance turn-by-turn navigation on incoming GPS state.
+        Returns list of (event_type, spoken_text, allow_network) tuples to speak.
+        """
+        if not self.active or self.current_dest is None:
+            return []
+
+        now_ts = time.time() if now is None else float(now)
+
+        # 1. Campus geofence hysteresis check
+        stop_msg = self.ro.check_navigation_geofence(loc)
+        if stop_msg:
+            self.stop()
+            self.logger.log("instruction", stop_msg, loc=loc)
+            return [("instruction", stop_msg, True)]
+
+        valid, _err = self.ro.validate_gps_fix(loc)
+        if not valid:
+            return []
+
+        fix, _age = self._extract_fix(loc)
+        lat = float(fix["lat"])
+        lon = float(fix["lon"])
+        fix_key = (fix.get("received_at"), fix.get("phone_time"))
+        is_new_fix = (fix_key == (None, None)) or (fix_key != self._last_fix_key)
+        self._last_fix_key = fix_key
+
+        # 2. Heading update only when speed > 0.5 m/s
+        spd = fix.get("speed")
+        brg = fix.get("bearing")
+        if spd is not None and float(spd) > 0.5 and brg is not None:
+            self.current_heading = float(brg) % 360.0
+
+        # 3. Stationary tracking (repeat current instruction once after 20s without movement)
+        if self.anchor_pos is None:
+            self.anchor_pos = (lat, lon)
+            self.anchor_time = now_ts
+            self.stationary_repeated = False
+        else:
+            moved_m = haversine_m(self.anchor_pos[0], self.anchor_pos[1], lat, lon)
+            if moved_m >= self.STATIONARY_MOVE_THRESHOLD_M:
+                self.anchor_pos = (lat, lon)
+                self.anchor_time = now_ts
+                self.stationary_repeated = False
+
+        # 4. Arrival check (within 5 m of entrance / target)
+        dest_lat = self.current_dest["lat"]
+        dest_lon = self.current_dest["lon"]
+        dist_to_dest_m = haversine_m(lat, lon, dest_lat, dest_lon)
+        if dist_to_dest_m <= self.ARRIVAL_RADIUS_M:
+            if self.current_dest.get("is_water"):
+                arr_msg = f"You are near {self.current_dest['spoken_name']}. Caution: water tank ahead. Stop here."
+            else:
+                arr_msg = f"You have arrived at {self.current_dest['spoken_name']}."
+            self.logger.log("arrival", arr_msg, loc=loc)
+            self.stop()
+            return [("arrival", arr_msg, True)]
+
+        # Wait if hazard speech/alert is active; hazard always comes first
+        if hazard_active:
+            return []
+
+        # 5. Route projection & off-route check (> 15 m for 3 consecutive fixes)
+        cross_track_m, progress_m = self.route_line_proj.project(lat, lon)
+
+        if is_new_fix:
+            if cross_track_m > self.OFF_ROUTE_DIST_M:
+                self.off_route_streak += 1
+                if self.off_route_streak >= self.OFF_ROUTE_CONSECUTIVE:
+                    self.off_route_streak = 0
+                    self._plan_route(lat, lon, self.current_dest)
+                    recalc_msg = "Recalculating."
+                    self.last_nav_speak_time = now_ts
+                    self.logger.log("recalculating", recalc_msg, loc=loc)
+                    if self.pending_repeat_after_hazard:
+                        self.pending_repeat_after_hazard = False
+                    return [("recalculating", recalc_msg, True)]
+            else:
+                self.off_route_streak = 0
+
+        # 6. Repeat pending instruction after a hazard interrupted navigation
+        if self.pending_repeat_after_hazard and self.pending_instruction:
+            msg = self.pending_instruction
+            self.pending_repeat_after_hazard = False
+            self.last_nav_speak_time = now_ts
+            self.logger.log("instruction", msg, loc=loc)
+            return [("instruction", msg, True)]
+
+        # 7. Advance passed turns
+        while self.next_turn_idx < len(self.turn_events):
+            ev = self.turn_events[self.next_turn_idx]
+            if progress_m > ev["dist_m"] + 3.0:
+                self.next_turn_idx += 1
+                self.last_straight_m = progress_m
+            else:
+                break
+
+        remaining_road_m = max(0.0, self.total_road_m - progress_m)
+
+        # 8. End of road route -> speak last-leg instruction (or water caution at road edge)
+        if remaining_road_m <= 5.0 and not self.last_leg_spoken:
+            if self.current_dest.get("is_water"):
+                leg_msg = f"You are near {self.current_dest['spoken_name']}. Caution: water tank ahead. Stop here."
+                self.last_leg_spoken = True
+                self.last_instruction = leg_msg
+                self.pending_instruction = leg_msg
+                self.last_nav_speak_time = now_ts
+                self.logger.log("arrival", leg_msg, loc=loc)
+                self.stop()
+                return [("arrival", leg_msg, True)]
+
+            end_lat = self.route_details["network_end_lat"]
+            end_lon = self.route_details["network_end_lon"]
+            leg_m = haversine_m(end_lat, end_lon, dest_lat, dest_lon)
+            if leg_m < 0.5:
+                leg_msg = f"{self.current_dest['spoken_name']} entrance is right in front of you."
+            else:
+                heading_ref = (
+                    self.current_heading
+                    if self.current_heading is not None
+                    else self.route_details["segments"][-1]["exit_bearing"]
+                )
+                leg_brg = bearing_deg(end_lat, end_lon, dest_lat, dest_lon)
+                rel_dir = get_relative_direction(heading_ref, leg_brg)
+                leg_steps = max(1, int(round(leg_m / self.step_length)))
+                step_word = "step" if leg_steps == 1 else "steps"
+                leg_msg = f"{self.current_dest['spoken_name']} entrance, {leg_steps} {step_word} {rel_dir}."
+
+            self.last_leg_spoken = True
+            self.last_instruction = leg_msg
+            self.pending_instruction = leg_msg
+            self.last_nav_speak_time = now_ts
+            self.logger.log("instruction", leg_msg, loc=loc)
+            return [("instruction", leg_msg, True)]
+
+        # 9. Next upcoming turn node ("In 20 steps, ..." and "Turn ... now.")
+        next_ev = self.turn_events[self.next_turn_idx] if self.next_turn_idx < len(self.turn_events) else None
+        if next_ev is not None:
+            dist_to_turn_m = next_ev["dist_m"] - progress_m
+            steps_to_turn = dist_to_turn_m / self.step_length
+
+            if -2.0 <= steps_to_turn <= self.NOW_TURN_MAX_STEPS and not next_ev["warned_now"]:
+                next_ev["warned_now"] = True
+                next_ev["warned_20"] = True
+                msg = f"{next_ev['action_cap']} now."
+                self.last_instruction = msg
+                self.pending_instruction = msg
+                self.last_nav_speak_time = now_ts
+                self.logger.log("instruction", msg, loc=loc)
+                return [("instruction", msg, True)]
+
+            if (
+                self.PRE_TURN_MIN_STEPS < steps_to_turn <= self.PRE_TURN_MAX_STEPS
+                and not next_ev["warned_20"]
+                and (now_ts - self.last_nav_speak_time) >= self.MIN_NAV_SPEECH_INTERVAL_SEC
+            ):
+                next_ev["warned_20"] = True
+                display_steps = int(round(steps_to_turn))
+                msg = f"In {display_steps} steps, {next_ev['action']}."
+                self.last_instruction = msg
+                self.pending_instruction = msg
+                self.last_nav_speak_time = now_ts
+                self.logger.log("instruction", msg, loc=loc)
+                return [("instruction", msg, True)]
+
+        # 10. Straight stretch periodic cue every 40 steps
+        dist_since_straight = progress_m - self.last_straight_m
+        next_turn_far = (next_ev is None) or ((next_ev["dist_m"] - progress_m) / self.step_length > self.PRE_TURN_MAX_STEPS)
+        if (
+            next_turn_far
+            and dist_since_straight >= self.STRAIGHT_INTERVAL_STEPS * self.step_length
+            and (now_ts - self.last_nav_speak_time) >= self.MIN_NAV_SPEECH_INTERVAL_SEC
+        ):
+            self.last_straight_m = progress_m
+            rem_total_m = remaining_road_m + float(self.route_details["last_leg_m"])
+            rem_steps = max(1, int(round(rem_total_m / self.step_length)))
+            step_word = "step" if rem_steps == 1 else "steps"
+            msg = f"Continue straight. {rem_steps} {step_word} to {self.current_dest['spoken_name']}."
+            self.last_instruction = msg
+            self.pending_instruction = msg
+            self.last_nav_speak_time = now_ts
+            self.logger.log("instruction", msg, loc=loc)
+            return [("instruction", msg, True)]
+
+        # 11. Stationary timeout -> repeat current instruction once after 20 s
+        if (
+            self.anchor_time is not None
+            and (now_ts - self.anchor_time) >= self.STATIONARY_TIMEOUT_SEC
+            and not self.stationary_repeated
+            and self.last_instruction
+            and (now_ts - self.last_nav_speak_time) >= self.MIN_NAV_SPEECH_INTERVAL_SEC
+        ):
+            self.stationary_repeated = True
+            self.last_nav_speak_time = now_ts
+            self.logger.log("instruction", self.last_instruction, loc=loc)
+            return [("instruction", self.last_instruction, True)]
+
+        return []

@@ -7,6 +7,9 @@ __pycache__/
 *.mp3
 temp_voice_*.mp3
 tts_cache/
+wake_samples/
+wake_training_data.zip
+logs/
 nav_log*.csv
 latest_gps.json
 *.tmp
@@ -32,6 +35,7 @@ stairs_sample_100/
 
 # Offline Models
 vosk-model-*
+models/vosk/
 *.onnx
 *.json
 !config.json
