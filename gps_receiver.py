@@ -101,7 +101,21 @@ def save_latest_gps(data, filename=GPS_FILENAME):
         json.dump(data, f, indent=2)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp_path, filename)
+    try:
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, filename)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 def get_current_location(filename=GPS_FILENAME, max_age=None):
     """
