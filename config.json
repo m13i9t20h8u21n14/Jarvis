@@ -3,6 +3,8 @@
   "debug_depth": false,
   "debug_stairs": false,
   "step_length_meters": 0.75,
+  "arrival_radius_meters": 10.0,
+  "turn_now_distance_meters": 7.0,
   "dataset_root": "../jarvis_datasets",
   "camera_url": "http://10.136.120.184:8080/video",
   "show_window": true,

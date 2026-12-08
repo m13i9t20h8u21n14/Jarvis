@@ -23,7 +23,7 @@ from gps_receiver import start_gps_server, get_current_location, get_lan_ips, ge
 from risk_scoring import RiskScoringEngine
 from hazard_database import HazardDatabase
 from route_optimizer import RouteOptimizer, compute_calibrated_step_length
-from turn_by_turn import TurnByTurnNavigator
+from turn_by_turn import TurnByTurnNavigator, format_road_name
 from floor_tracker import FloorTracker
 from ultralytics import YOLO
 from gtts import gTTS
@@ -298,6 +298,7 @@ from config_manager import (
     set_active_mode,
     get_step_length,
     set_step_length,
+    get_nav_tuning,
     get_camera_url,
     get_show_window,
     get_microphone,
@@ -385,14 +386,37 @@ def _load_spoken_destinations(destinations_path="destinations.json"):
         return []
 
 
-def build_nav_vocabulary(destinations_path="destinations.json"):
+def _load_campus_road_names(graph_path="campus_graph.json"):
+    """Load unique formatted road names from campus_graph.json edges."""
+    if not graph_path or not os.path.exists(graph_path):
+        resolved = os.path.join(os.path.dirname(os.path.abspath(__file__)), "campus_graph.json")
+        if os.path.exists(resolved):
+            graph_path = resolved
+        else:
+            return []
+    try:
+        with open(graph_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        roads = set()
+        for edge in data.get("edges", []):
+            formatted = format_road_name(edge.get("name"))
+            if formatted:
+                roads.add(formatted)
+        return sorted(roads)
+    except Exception as exc:
+        print(f"[TTS Cache] Failed reading road names from '{graph_path}': {exc}")
+        return []
+
+
+def build_nav_vocabulary(destinations_path="destinations.json", graph_path="campus_graph.json"):
     """
     Build the fixed campus navigation phrase & fragment set for tts_cache:
     - 'In N steps, turn left/right' (plus U-turn) for N in 1-30 and 40-500 by tens
     - 'Turn left/right now', 'Continue straight', 'Recalculating.', 'Waiting for location.',
       'Navigation is only available inside Siddaganga Mutt.', 'Starting.', 'N steps.'
     - Every building in destinations.json: '<building>.', 'You have arrived at <building>.',
-      'to <building>.', '<building> entrance.', and water tank caution fragments
+      'to <building>.', '<building> entrance.', water tank caution, and Gadduge disambiguation
+    - Every named road in campus_graph.json: 'onto <road>.'
     """
     phrases = {
         "Turn left now.",
@@ -425,7 +449,8 @@ def build_nav_vocabulary(destinations_path="destinations.json"):
         phrases.add(f"In {n} {step_word}, turn right.")
         phrases.add(f"In {n} {step_word}, make a U-turn.")
 
-    for building, is_water in _load_spoken_destinations(destinations_path):
+    spoken_dests = _load_spoken_destinations(destinations_path)
+    for building, is_water in spoken_dests:
         phrases.add(f"{building}.")
         phrases.add(f"to {building}.")
         if is_water:
@@ -434,6 +459,14 @@ def build_nav_vocabulary(destinations_path="destinations.json"):
             phrases.add(f"You have arrived at {building}.")
             phrases.add(f"{building} entrance.")
             phrases.add(f"{building} entrance is right in front of you.")
+
+    gadduges = [b for b, _w in spoken_dests if "gadduge" in b.lower()]
+    if len(gadduges) >= 2:
+        phrases.add(f"Did you mean {gadduges[0]} or {gadduges[1]}?")
+        phrases.add(f"Did you mean {gadduges[1]} or {gadduges[0]}?")
+
+    for road_name in _load_campus_road_names(graph_path):
+        phrases.add(f"onto {road_name}.")
 
     return sorted(phrases)
 
@@ -1212,7 +1245,13 @@ def main():
     risk_engine = RiskScoringEngine()
     hazard_db = HazardDatabase()
     route_optimizer = RouteOptimizer(hazard_db)
-    navigator = TurnByTurnNavigator(route_optimizer, step_length=get_step_length(APP_CONFIG))
+    nav_tuning = get_nav_tuning(APP_CONFIG)
+    navigator = TurnByTurnNavigator(
+        route_optimizer,
+        step_length=get_step_length(APP_CONFIG),
+        arrival_radius_m=nav_tuning["arrival_radius_m"],
+        turn_now_distance_m=nav_tuning["turn_now_distance_m"],
+    )
     haptics = HapticFeedback()
     floor_tracker = FloorTracker()
     

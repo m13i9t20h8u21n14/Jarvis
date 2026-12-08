@@ -13,6 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from gps_receiver import LocationResult
+from config_manager import get_nav_tuning
 from route_optimizer import RouteOptimizer
 from turn_by_turn import (
     NAV_LOG_HEADERS,
@@ -21,6 +22,11 @@ from turn_by_turn import (
     classify_manoeuvre,
     format_road_name,
     match_destination,
+)
+from turn_by_turn_core import (
+    PolylineProjector,
+    TurnByTurnNavigator as CoreTurnByTurnNavigator,
+    match_destination as core_match_destination,
 )
 
 
@@ -361,6 +367,109 @@ def test_nav_logger_rotation_retention_and_session_id():
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_route_length_consistency_last_leg_and_arrival():
+    """
+    Regression test for Bug #1 & outdoor config tuning:
+    For Dining Hall, Guest House, and Kalyani from Main Gate, road_distance_m and polyline length
+    must match within 1 m, and last_leg + arrival (and water caution for Kalyani) must fire.
+    """
+    tuning = get_nav_tuning()
+    assert tuning["arrival_radius_m"] == 10.0
+    assert tuning["turn_now_distance_m"] == 7.0
+
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    mg_lat, mg_lon = ro.main_gate
+
+    for NavCls in (TurnByTurnNavigator, CoreTurnByTurnNavigator):
+        tmp_dir = tempfile.mkdtemp(prefix="nav_reg_")
+        try:
+            nav = NavCls(
+                ro,
+                step_length=0.75,
+                destinations_path=str(PROJECT_ROOT / "destinations.json"),
+                log_path=os.path.join(tmp_dir, "nav_log.csv"),
+            )
+            assert nav.arrival_radius_m == 10.0
+            assert nav.turn_now_distance_m == 7.0
+
+            for cmd, osm_key, is_water in [
+                ("take me to dining hall", "DINING HALL", False),
+                ("take me to guest house", "Gosala Siddeshwara(mutt) Guest House", False),
+                ("take me to kalyani", "KALYANI", True),
+            ]:
+                start_loc = make_fix(mg_lat, mg_lon, t_sec=0, speed=1.2, bearing=86.0)
+                handled, _start_msgs = nav.handle_command(cmd, loc=start_loc, now=0.0)
+                assert handled and nav.active
+
+                det = nav.route_details
+                poly = det["polyline_coords"]
+                hav_poly_m = sum(ro.haversine(a[0], a[1], b[0], b[1]) for a, b in zip(poly[:-1], poly[1:]))
+                proj_len_m = PolylineProjector(poly).seg_cum_m[-1]
+                assert abs(det["road_distance_m"] - hav_poly_m) < 1.0, (NavCls.__name__, osm_key, det["road_distance_m"], hav_poly_m)
+                assert abs(det["road_distance_m"] - proj_len_m) < 1.0, (NavCls.__name__, osm_key, det["road_distance_m"], proj_len_m)
+
+                pts = list(poly)
+                if not is_water:
+                    end_pt = (det["target_lat"], det["target_lon"])
+                    if ro.haversine(pts[-1][0], pts[-1][1], end_pt[0], end_pt[1]) > 0.5:
+                        pts.append(end_pt)
+                track = build_recorded_track(pts, ro, step_speed=1.2, noise_m=0.0, seed=1)
+
+                spoken = []
+                for lat, lon, t_sec, spd, brg in track:
+                    evs = nav.update(make_fix(lat, lon, t_sec, speed=spd, bearing=brg), now=t_sec, hazard_active=False)
+                    spoken.extend(evs)
+                    if not nav.active:
+                        break
+
+                texts = [txt for _t, txt, _n in spoken]
+                assert not nav.active, f"{NavCls.__name__} did not stop cleanly on {osm_key}"
+                if is_water:
+                    assert any("Caution: water tank ahead. Stop here." in txt for txt in texts), (NavCls.__name__, texts)
+                    assert all("entrance" not in txt.lower() for txt in texts)
+                else:
+                    assert any("entrance" in txt.lower() for txt in texts), (NavCls.__name__, osm_key, texts)
+                    assert any(txt.startswith("You have arrived at ") for txt in texts), (NavCls.__name__, osm_key, texts)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_gadduge_fuzzy_match_specific_vs_ambiguous():
+    """
+    Regression test for Bug #2:
+    'shivakumar gaddugay' -> Shivakumar Swamiji Gadduge with no ambiguity prompt;
+    bare 'gadduge' -> still asks which one.
+    """
+    tmp_dir = tempfile.mkdtemp(prefix="nav_gadduge_")
+    try:
+        ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+        mg_loc = make_fix(ro.main_gate[0], ro.main_gate[1], t_sec=0)
+        for NavCls, matcher in (
+            (TurnByTurnNavigator, match_destination),
+            (CoreTurnByTurnNavigator, core_match_destination),
+        ):
+            nav = NavCls(
+                ro,
+                destinations_path=str(PROJECT_ROOT / "destinations.json"),
+                log_path=os.path.join(tmp_dir, f"{NavCls.__name__}.csv"),
+            )
+            st_spec, m_spec = matcher("shivakumar gaddugay", nav.destinations)
+            assert st_spec == "match" and m_spec["spoken_name"] == "Shivakumar Swamiji Gadduge", (NavCls.__name__, st_spec, m_spec)
+
+            handled, msgs = nav.handle_command("take me to shivakumar gaddugay", loc=mg_loc, now=0.0)
+            assert handled and msgs[0].startswith("Shivakumar Swamiji Gadduge.") and "Did you mean" not in msgs[0]
+            nav.stop()
+
+            st_amb, pair = matcher("gadduge", nav.destinations)
+            assert st_amb == "ambiguous" and len(pair) == 2, (NavCls.__name__, st_amb, pair)
+
+            handled2, msgs2 = nav.handle_command("take me to gadduge", loc=mg_loc, now=1.0)
+            assert handled2 and msgs2[0] == "Did you mean Shivakumar Swamiji Gadduge or Shri Atavi Shivayogi Gadduge?", (NavCls.__name__, msgs2)
+            nav.stop()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_commands_aliases_and_disambiguation()
     test_manoeuvre_classification_and_heading_and_stationary()
@@ -368,4 +477,6 @@ if __name__ == "__main__":
     test_off_route_recalculation()
     test_water_tank_kalyani_stops_at_road_no_open_ground_leg()
     test_nav_logger_rotation_retention_and_session_id()
+    test_route_length_consistency_last_leg_and_arrival()
+    test_gadduge_fuzzy_match_specific_vs_ambiguous()
     print("\nALL TURN-BY-TURN NAVIGATION TESTS PASSED!")

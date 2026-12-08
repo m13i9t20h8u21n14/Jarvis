@@ -62,6 +62,11 @@ def test_nav_vocabulary_covers_all_destinations_and_step_ranges():
         else:
             assert f"You have arrived at {spoken}." in vocab
 
+    # Named campus roads from campus_graph.json + Gadduge disambiguation prompt
+    assert "onto Dining Hall Road." in vocab
+    assert "onto Post office road." in vocab
+    assert "Did you mean Shivakumar Swamiji Gadduge or Shri Atavi Shivayogi Gadduge?" in vocab
+
 
 def test_build_alert_vocabulary_includes_nav_vocabulary():
     vocab = set(assistant.build_alert_vocabulary(assistant.APP_CONFIG))

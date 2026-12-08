@@ -9,6 +9,11 @@ from datetime import datetime
 from rapidfuzz import fuzz
 from shapely.geometry import LineString, Point
 
+try:
+    from config_manager import get_nav_tuning as _get_nav_tuning
+except ImportError:
+    _get_nav_tuning = None
+
 from route_optimizer import (
     DEFAULT_STEP_LENGTH_M,
     MAX_FIX_ACCURACY_M,
@@ -157,6 +162,11 @@ def match_destination(query, destinations, threshold=80.0, ambiguity_margin=8.0)
         return "none", None
 
     scored.sort(key=lambda x: x[0], reverse=True)
+    if q in ("gadduge", "gaddige", "gaddugay"):
+        gadduges = [d for _s, d in scored if "gadduge" in d["spoken_name"].lower()]
+        if len(gadduges) >= 2:
+            return "ambiguous", (gadduges[0], gadduges[1])
+
     if len(scored) >= 2 and (scored[0][0] - scored[1][0]) <= ambiguity_margin:
         return "ambiguous", (scored[0][1], scored[1][1])
 
@@ -272,10 +282,11 @@ class TurnByTurnNavigator:
 
     OFF_ROUTE_DIST_M = 15.0
     OFF_ROUTE_CONSECUTIVE = 3
-    ARRIVAL_RADIUS_M = 5.0
+    ARRIVAL_RADIUS_M = 10.0
+    TURN_NOW_DISTANCE_M = 7.0
     PRE_TURN_MIN_STEPS = 5.0
     PRE_TURN_MAX_STEPS = 22.0
-    NOW_TURN_MAX_STEPS = 4.5
+    NOW_TURN_MAX_STEPS = round(TURN_NOW_DISTANCE_M / DEFAULT_STEP_LENGTH_M, 2)
     STRAIGHT_INTERVAL_STEPS = 40.0
     STATIONARY_TIMEOUT_SEC = 20.0
     STATIONARY_MOVE_THRESHOLD_M = 2.5
@@ -287,9 +298,23 @@ class TurnByTurnNavigator:
         step_length=DEFAULT_STEP_LENGTH_M,
         destinations_path="destinations.json",
         log_path=os.path.join("logs", "nav_log.csv"),
+        arrival_radius_m=None,
+        turn_now_distance_m=None,
     ):
         self.ro = route_optimizer
         self.step_length = float(step_length) if step_length else DEFAULT_STEP_LENGTH_M
+        tuning = _get_nav_tuning() if _get_nav_tuning is not None else {}
+        self.arrival_radius_m = float(
+            arrival_radius_m
+            if arrival_radius_m is not None
+            else tuning.get("arrival_radius_m", self.ARRIVAL_RADIUS_M)
+        )
+        self.turn_now_distance_m = float(
+            turn_now_distance_m
+            if turn_now_distance_m is not None
+            else tuning.get("turn_now_distance_m", self.TURN_NOW_DISTANCE_M)
+        )
+        self.now_turn_max_steps = self.turn_now_distance_m / self.step_length
         self.destinations = load_destinations(destinations_path, route_optimizer=self.ro)
         self.logger = NavLogger(log_path=log_path)
 
@@ -372,12 +397,12 @@ class TurnByTurnNavigator:
             return False
 
         self.route_details = details
-        self.total_road_m = float(details["road_distance_m"])
         poly_pts = details.get("polyline_coords") or [
             (details["network_end_lat"], details["network_end_lon"])
         ]
         proj_pts = [self.ro._to_metric_crs.transform(px_lon, px_lat) for px_lat, px_lon in poly_pts]
         self.route_line_proj = LineString(proj_pts) if len(proj_pts) >= 2 else Point(proj_pts[0]).buffer(0.1)
+        self.total_road_m = float(self.route_line_proj.length) if len(proj_pts) >= 2 else float(details["road_distance_m"])
         self.turn_events = self._build_turn_events(details)
         self.next_turn_idx = 0
         self.last_straight_m = 0.0
@@ -579,18 +604,21 @@ class TurnByTurnNavigator:
                 self.anchor_time = now_ts
                 self.stationary_repeated = False
 
-        # 4. Arrival check (within 5 m of entrance / target)
-        dest_lat = self.current_dest["lat"]
-        dest_lon = self.current_dest["lon"]
+        # 4. Arrival check (against route_details snapped target for water / building entrance)
+        dest_lat = float((self.route_details or {}).get("target_lat", self.current_dest["lat"]))
+        dest_lon = float((self.route_details or {}).get("target_lon", self.current_dest["lon"]))
         dist_to_dest_m = self.ro.haversine(lat, lon, dest_lat, dest_lon)
-        if dist_to_dest_m <= self.ARRIVAL_RADIUS_M:
+        if dist_to_dest_m <= self.arrival_radius_m:
             if self.current_dest.get("is_water"):
                 arr_msg = f"You are near {self.current_dest['spoken_name']}. Caution: water tank ahead. Stop here."
-            else:
+                self.logger.log("arrival", arr_msg, loc=loc)
+                self.stop()
+                return [("arrival", arr_msg, True)]
+            if self.last_leg_spoken or float((self.route_details or {}).get("last_leg_m", 0.0)) > self.arrival_radius_m:
                 arr_msg = f"You have arrived at {self.current_dest['spoken_name']}."
-            self.logger.log("arrival", arr_msg, loc=loc)
-            self.stop()
-            return [("arrival", arr_msg, True)]
+                self.logger.log("arrival", arr_msg, loc=loc)
+                self.stop()
+                return [("arrival", arr_msg, True)]
 
         # Wait if hazard speech/alert is active; hazard always comes first
         if hazard_active:
@@ -637,7 +665,7 @@ class TurnByTurnNavigator:
         remaining_road_m = max(0.0, self.total_road_m - progress_m)
 
         # 8. End of road route -> speak last-leg instruction (or water caution at road edge)
-        if remaining_road_m <= 5.0 and not self.last_leg_spoken:
+        if remaining_road_m <= self.arrival_radius_m and not self.last_leg_spoken:
             if self.current_dest.get("is_water"):
                 leg_msg = f"You are near {self.current_dest['spoken_name']}. Caution: water tank ahead. Stop here."
                 self.last_leg_spoken = True
@@ -678,8 +706,8 @@ class TurnByTurnNavigator:
             dist_to_turn_m = next_ev["dist_m"] - progress_m
             steps_to_turn = dist_to_turn_m / self.step_length
 
-            # Urgent ~3-step execution cue (bypasses normal straight-interval timer)
-            if -2.0 <= steps_to_turn <= self.NOW_TURN_MAX_STEPS and not next_ev["warned_now"]:
+            # Urgent execution cue ~6-8 m before turn (bypasses normal straight-interval timer)
+            if -2.0 <= steps_to_turn <= self.now_turn_max_steps and not next_ev["warned_now"]:
                 next_ev["warned_now"] = True
                 next_ev["warned_20"] = True
                 msg = f"{next_ev['action_cap']} now."

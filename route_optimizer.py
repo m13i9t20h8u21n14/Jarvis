@@ -517,6 +517,49 @@ class RouteOptimizer:
             return s.title()
         return s
 
+    @staticmethod
+    def _slice_linestring_coords(coords_uv, line_uv, d0, d1):
+        """Return ordered (lon, lat) vertices along coords_uv between line distances d0 and d1."""
+        reverse = d0 > d1
+        lo, hi = (d1, d0) if reverse else (d0, d1)
+        p_lo = line_uv.interpolate(lo)
+        p_hi = line_uv.interpolate(hi)
+        sub = [(float(p_lo.x), float(p_lo.y))]
+        cum = 0.0
+        for c_a, c_b in zip(coords_uv[:-1], coords_uv[1:]):
+            cum += math.hypot(c_b[0] - c_a[0], c_b[1] - c_a[1])
+            if lo < cum < hi:
+                pt = (float(c_b[0]), float(c_b[1]))
+                if pt != sub[-1]:
+                    sub.append(pt)
+        end_pt = (float(p_hi.x), float(p_hi.y))
+        if end_pt != sub[-1]:
+            sub.append(end_pt)
+        if len(sub) < 2:
+            sub = [sub[0], end_pt]
+        if reverse:
+            sub.reverse()
+        return sub
+
+    def _edge_coords_uv(self, u, v, data):
+        """Return (coords_uv, LineString) oriented from node u to node v."""
+        ux, uy = float(self.graph.nodes[u]["x"]), float(self.graph.nodes[u]["y"])
+        vx, vy = float(self.graph.nodes[v]["x"]), float(self.graph.nodes[v]["y"])
+        raw_geom = data.get("geometry")
+        if raw_geom is not None and len(raw_geom.coords) >= 2:
+            coords_uv = [(float(x), float(y)) for x, y in raw_geom.coords]
+            if self.haversine(uy, ux, coords_uv[-1][1], coords_uv[-1][0]) < self.haversine(uy, ux, coords_uv[0][1], coords_uv[0][0]):
+                coords_uv.reverse()
+        else:
+            coords_uv = [(ux, uy), (vx, vy)]
+        return coords_uv, LineString(coords_uv)
+
+    def _polyline_haversine_m(self, coords_lonlat):
+        return sum(
+            self.haversine(a[1], a[0], b[1], b[0])
+            for a, b in zip(coords_lonlat[:-1], coords_lonlat[1:])
+        )
+
     def calculate_route_details(
         self,
         start_lat,
@@ -567,18 +610,17 @@ class RouteOptimizer:
         def _connect_virtual(vnode, snap, is_start):
             d = snap["data"]
             u, v = snap["u"], snap["v"]
-            frac = snap["frac"]
-            total_len = max(0.1, float(d.get("length", 1.0)))
             pen = float(d.get("road_penalty", 1.0))
-            du = max(0.01, total_len * frac)
-            dv = max(0.01, total_len * (1.0 - frac))
             base = {"highway": d.get("highway"), "name": d.get("name"), "road_penalty": pen}
-            if is_start:
-                g_tmp.add_edge(vnode, u, length=du, safe_weight=du * pen, **base)
-                g_tmp.add_edge(vnode, v, length=dv, safe_weight=dv * pen, **base)
-            else:
-                g_tmp.add_edge(u, vnode, length=du, safe_weight=du * pen, **base)
-                g_tmp.add_edge(v, vnode, length=dv, safe_weight=dv * pen, **base)
+            coords_uv, line_uv = self._edge_coords_uv(u, v, d)
+            snap_d = line_uv.project(Point(float(snap["lon"]), float(snap["lat"])))
+
+            for nbr, nbr_d in ((u, 0.0), (v, line_uv.length)):
+                d_from, d_to = (snap_d, nbr_d) if is_start else (nbr_d, snap_d)
+                sub_coords = self._slice_linestring_coords(coords_uv, line_uv, d_from, d_to)
+                seg_m = max(0.01, self._polyline_haversine_m(sub_coords))
+                edge_u, edge_v = (vnode, nbr) if is_start else (nbr, vnode)
+                g_tmp.add_edge(edge_u, edge_v, length=seg_m, safe_weight=seg_m * pen, geometry=LineString(sub_coords), **base)
 
         _connect_virtual(start_vnode, start_snap, is_start=True)
         _connect_virtual(end_vnode, end_snap, is_start=False)
@@ -586,16 +628,22 @@ class RouteOptimizer:
         if (start_snap["u"], start_snap["v"]) == (end_snap["u"], end_snap["v"]) or (
             start_snap["u"], start_snap["v"]
         ) == (end_snap["v"], end_snap["u"]):
-            direct_m = max(0.01, self.haversine(start_snap["lat"], start_snap["lon"], end_snap["lat"], end_snap["lon"]))
-            pen = float(start_snap["data"].get("road_penalty", 1.0))
+            d_same = start_snap["data"]
+            coords_uv, line_uv = self._edge_coords_uv(start_snap["u"], start_snap["v"], d_same)
+            d1 = line_uv.project(Point(float(start_snap["lon"]), float(start_snap["lat"])))
+            d2 = line_uv.project(Point(float(end_snap["lon"]), float(end_snap["lat"])))
+            direct_coords = self._slice_linestring_coords(coords_uv, line_uv, d1, d2)
+            direct_m = max(0.01, self._polyline_haversine_m(direct_coords))
+            pen = float(d_same.get("road_penalty", 1.0))
             g_tmp.add_edge(
                 start_vnode,
                 end_vnode,
                 length=direct_m,
                 safe_weight=direct_m * pen,
-                highway=start_snap["data"].get("highway"),
-                name=start_snap["data"].get("name"),
+                highway=d_same.get("highway"),
+                name=d_same.get("name"),
                 road_penalty=pen,
+                geometry=LineString(direct_coords),
             )
 
         path = ox.shortest_path(g_tmp, start_vnode, end_vnode, weight="safe_weight")

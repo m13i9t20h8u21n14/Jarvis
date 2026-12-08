@@ -51,6 +51,8 @@ DEFAULT_CONFIG = {
     "debug_depth": False,
     "debug_stairs": False,
     "step_length_meters": 0.75,
+    "arrival_radius_meters": 10.0,
+    "turn_now_distance_meters": 7.0,
     "dataset_root": "../jarvis_datasets",
     "camera_url": "http://172.19.69.26:8080/video",
     "show_window": True,
@@ -153,6 +155,18 @@ def get_step_length(config_data=None, path=None):
     if val is None:
         val = config_data.get("steps", {}).get("step_length_meters", 0.75)
     return float(val)
+
+
+def get_nav_tuning(config_data=None, path=None):
+    """Return tunable outdoor turn-by-turn thresholds (arrival_radius_m, turn_now_distance_m)."""
+    if config_data is None:
+        config_data = load_config(path)
+    arrival_m = float(config_data.get("arrival_radius_meters", 10.0))
+    turn_now_m = float(config_data.get("turn_now_distance_meters", 7.0))
+    return {
+        "arrival_radius_m": max(1.0, arrival_m),
+        "turn_now_distance_m": max(1.0, turn_now_m),
+    }
 
 def set_step_length(step_length_meters, path=None):
     step_length_meters = float(step_length_meters)
