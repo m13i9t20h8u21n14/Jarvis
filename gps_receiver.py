@@ -9,6 +9,7 @@ import threading
 import time
 
 GPS_FILENAME = "latest_gps.json"
+MAX_FUTURE_SKEW_SEC = 5.0
 
 def get_lan_ips():
     """Returns a list of local non-loopback IPv4 addresses."""
@@ -146,19 +147,51 @@ def _effective_fix_timestamp(data):
     return None
 
 
+def sanitize_gps_file(filename=GPS_FILENAME, max_future_sec=MAX_FUTURE_SKEW_SEC):
+    """
+    Clear any corrupted future-dated fix (> max_future_sec in the future) left on disk
+    so it cannot block valid fixes on startup. Returns True if cleared.
+    """
+    if not filename or not os.path.exists(filename):
+        return False
+    try:
+        with open(filename, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+        existing_ts = _effective_fix_timestamp(existing)
+        if existing_ts is not None and (float(existing_ts) - time.time()) > float(max_future_sec):
+            print(
+                f"[GPS Receiver WARNING] Clearing future-dated fix from '{filename}' "
+                f"(+{float(existing_ts) - time.time():.1f}s ahead of clock)."
+            )
+            os.remove(filename)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def save_latest_gps(data, filename=GPS_FILENAME):
     """
     Writes GPS data atomically using a temporary file and os.replace.
-    Ignores out-of-order fixes whose timestamp is older than the newest stored fix.
-    Returns True if saved, False if ignored as out-of-order.
+    Rejects future-dated fixes (> MAX_FUTURE_SKEW_SEC ahead of laptop clock) and ignores
+    out-of-order fixes older than a valid stored fix. Returns True if saved.
     """
+    now = time.time()
+    new_ts = _effective_fix_timestamp(data)
+    if new_ts is not None and (float(new_ts) - now) > MAX_FUTURE_SKEW_SEC:
+        return False
+
     if os.path.exists(filename):
         try:
             with open(filename, "r", encoding="utf-8") as f:
                 existing = json.load(f)
             existing_ts = _effective_fix_timestamp(existing)
-            new_ts = _effective_fix_timestamp(data)
-            if existing_ts is not None and new_ts is not None and float(new_ts) < float(existing_ts):
+            if (
+                existing_ts is not None
+                and new_ts is not None
+                and (float(existing_ts) - now) <= MAX_FUTURE_SKEW_SEC
+                and float(new_ts) < float(existing_ts)
+            ):
                 return False
         except Exception:
             pass
@@ -208,7 +241,10 @@ def get_current_location(filename=GPS_FILENAME, max_age=None):
         if ref_ts is None:
             ref_ts = 0.0
         now = time.time()
-        age = max(0.0, now - float(ref_ts))
+        raw_age = now - float(ref_ts)
+        if raw_age < -MAX_FUTURE_SKEW_SEC:
+            return None
+        age = max(0.0, raw_age)
         if max_age is not None and age > max_age:
             return None
         data["age"] = age
@@ -371,6 +407,7 @@ class GPSHandler(BaseHTTPRequestHandler):
 
 def start_gps_server(port=8081, filename=GPS_FILENAME, print_urls=True):
     """Starts the GPS server in a daemon background thread."""
+    sanitize_gps_file(filename=filename)
     GPSHandler.gps_file = filename
     server_address = ('', port)
     httpd = HTTPServer(server_address, GPSHandler)

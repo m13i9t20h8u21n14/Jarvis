@@ -15,11 +15,14 @@ from gps_receiver import (
     start_gps_server,
     get_current_location,
     save_latest_gps,
+    sanitize_gps_file,
+    parse_gps_payload,
     get_lan_ips,
     get_gpslogger_url,
     LocationResult,
     GPS_FILENAME
 )
+from route_optimizer import RouteOptimizer
 
 TEST_FILE = "test_latest_gps.json"
 TEST_PORT = 8089
@@ -214,10 +217,74 @@ def test_startup_helpers():
         print(f"  IP: {ip} -> URL: {url}")
     print("[PASS] Startup LAN IPs and GPSLogger URLs generated correctly.")
 
+
+def test_future_dated_fix_rejected_and_cleared_on_startup():
+    """
+    A fix timestamped > 5 s in the future must be treated as invalid by gps_receiver
+    and validate_gps_fix, and a corrupted future-dated file on disk must not block
+    subsequent real fixes and is cleared on server startup.
+    """
+    import tempfile
+
+    tmp_dir = tempfile.mkdtemp(prefix="gps_future_")
+    try:
+        future_file = os.path.join(tmp_dir, "latest_gps.json")
+        now_t = time.time()
+        future_ts = now_t + 120.0
+        future_iso = datetime.fromtimestamp(future_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        future_pkt = parse_gps_payload({
+            "location": {
+                "timestamp": future_iso,
+                "coords": {"latitude": 13.3215, "longitude": 77.1485, "accuracy": 4.0},
+            }
+        })
+
+        # 1. save_latest_gps refuses to persist a >5 s future-dated fix
+        assert save_latest_gps(future_pkt, filename=future_file) is False
+        assert not os.path.exists(future_file)
+
+        # 2. If a corrupted future-dated fix was left on disk externally, get_current_location
+        #    and validate_gps_fix treat it as invalid instead of clamping age to 0.0
+        with open(future_file, "w", encoding="utf-8") as f:
+            json.dump(future_pkt, f)
+
+        assert get_current_location(filename=future_file) is None
+
+        ro = RouteOptimizer(osm_file=None)
+        valid_bad, err_bad = ro.validate_gps_fix(LocationResult(future_pkt, age=-120.0))
+        assert valid_bad is False and err_bad == "Waiting for location."
+        valid_dict, _ = ro.validate_gps_fix(future_pkt)
+        assert valid_dict is False
+
+        # 3. Corrupted future-dated file does NOT block a valid current fix from saving
+        valid_iso = datetime.fromtimestamp(now_t - 1.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        valid_pkt = parse_gps_payload({
+            "location": {
+                "timestamp": valid_iso,
+                "coords": {"latitude": 13.3224522, "longitude": 77.1466293, "accuracy": 5.0},
+            }
+        })
+        assert save_latest_gps(valid_pkt, filename=future_file) is True
+        loc = get_current_location(filename=future_file)
+        assert loc is not None and abs(loc.lat - 13.3224522) < 1e-6
+
+        # 4. Also verify start_gps_server clears a leftover future-dated file on startup
+        with open(future_file, "w", encoding="utf-8") as f:
+            json.dump(future_pkt, f)
+        srv = start_gps_server(port=TEST_PORT + 2, filename=future_file, print_urls=False)
+        try:
+            assert not os.path.exists(future_file)
+        finally:
+            srv.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     print("=== RUNNING GPS RECEIVER TEST SUITE ===")
     test_missing_file()
     test_stale_fix()
     test_curl_endpoints()
     test_startup_helpers()
+    test_future_dated_fix_rejected_and_cleared_on_startup()
     print("\n=== ALL GPS RECEIVER TESTS PASSED SUCCESSFULLY! ===")

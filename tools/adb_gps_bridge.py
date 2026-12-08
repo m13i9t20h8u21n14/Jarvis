@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from gps_receiver import GPS_FILENAME, get_current_location, start_gps_server
+from gps_receiver import GPS_FILENAME, get_current_location, sanitize_gps_file, start_gps_server
 
 
 DEFAULT_ADB_CANDIDATES = (
@@ -102,6 +102,48 @@ def ensure_adb_reverse(adb_path, serial, port=8081, timeout=5.0):
     return True
 
 
+def check_phone_clock_skew(adb_path, serial, max_skew_sec=5.0, timeout=5.0):
+    """
+    Compare phone UTC epoch (`adb shell date +%s`) against laptop time.time().
+    Prints difference and emits a warning if |delta| > max_skew_sec.
+    Returns signed delta (phone_epoch - laptop_epoch) or None on error.
+    """
+    cmd = [adb_path]
+    if serial:
+        cmd.extend(["-s", serial])
+    cmd.extend(["shell", "date", "+%s"])
+    t0 = time.time()
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception as exc:
+        print(f"[ADB Bridge WARNING] Could not read phone clock: {exc}", flush=True)
+        return None
+    t1 = time.time()
+    if res.returncode != 0:
+        print(
+            f"[ADB Bridge WARNING] Phone clock check failed ({res.stderr.strip() or res.stdout.strip()}).",
+            flush=True,
+        )
+        return None
+    raw = (res.stdout or "").strip().splitlines()
+    try:
+        phone_epoch = float(raw[-1].strip())
+    except Exception:
+        print(f"[ADB Bridge WARNING] Unparseable phone clock output: {res.stdout!r}", flush=True)
+        return None
+
+    laptop_epoch = 0.5 * (t0 + t1)
+    delta_s = phone_epoch - laptop_epoch
+    print(f"[ADB Bridge] Clock difference (phone - laptop): {delta_s:+.2f}s", flush=True)
+    if abs(delta_s) > float(max_skew_sec):
+        print(
+            f"[ADB Bridge WARNING] Phone clock skew is {abs(delta_s):.2f}s (> {float(max_skew_sec):.1f}s)! "
+            "Enable 'Set time automatically' on phone or fix age checks may reject live/future fixes.",
+            flush=True,
+        )
+    return delta_s
+
+
 def is_port_accepting_local(port, host="127.0.0.1", timeout=0.4):
     """Return True if a local server is already listening on host:port."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -146,6 +188,7 @@ def run_usb_bridge(
     resolved_adb = resolve_adb_path(adb_path)
     print(f"[ADB Bridge] Using adb: {resolved_adb}")
 
+    sanitize_gps_file(filename=filename)
     server, started_here = ensure_gps_receiver(port=port, filename=filename)
     if started_here:
         print(f"[ADB Bridge] Started gps_receiver.py on http://127.0.0.1:{port} -> '{filename}'")
@@ -201,6 +244,7 @@ def run_usb_bridge(
                             f"`adb reverse tcp:{port} tcp:{port}`.",
                             flush=True,
                         )
+                        check_phone_clock_skew(resolved_adb, chosen)
                 except Exception as exc:
                     if reverse_active or not warned_disconnected:
                         print(f"[ADB Bridge WARNING] ADB connection issue ({exc}). Retrying...", flush=True)

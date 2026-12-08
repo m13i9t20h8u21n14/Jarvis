@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -75,10 +76,12 @@ def test_run_usb_bridge_reconnects_and_streams_fixes(tmp_path):
 
     def sender():
         time.sleep(0.35)
+        base_t = time.time() - 2.0
         for i in range(2):
+            ts_iso = datetime.fromtimestamp(base_t + i, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             payload = {
                 "location": {
-                    "timestamp": f"2026-12-08T17:00:0{i}Z",
+                    "timestamp": ts_iso,
                     "coords": {
                         "latitude": 13.3224522 + i * 0.0001,
                         "longitude": 77.1466293,
@@ -100,7 +103,8 @@ def test_run_usb_bridge_reconnects_and_streams_fixes(tmp_path):
 
     with mock.patch("tools.adb_gps_bridge.resolve_adb_path", return_value="C:/adb.exe"), \
          mock.patch("tools.adb_gps_bridge.list_connected_devices", side_effect=fake_list), \
-         mock.patch("tools.adb_gps_bridge.ensure_adb_reverse", side_effect=fake_reverse):
+         mock.patch("tools.adb_gps_bridge.ensure_adb_reverse", side_effect=fake_reverse), \
+         mock.patch("tools.adb_gps_bridge.check_phone_clock_skew", return_value=0.1) as skew_mock:
         t = threading.Thread(target=sender, daemon=True)
         t.start()
         captured = adb_gps_bridge.run_usb_bridge(
@@ -116,3 +120,22 @@ def test_run_usb_bridge_reconnects_and_streams_fixes(tmp_path):
     assert len(captured) == 2
     assert captured[0]["fix"]["lat"] == pytest.approx(13.3224522, abs=1e-6)
     assert ("DEV1", 8091) in reverse_calls
+    skew_mock.assert_called_once()
+
+
+def test_check_phone_clock_skew_warns_above_5s(capsys):
+    now_t = time.time()
+
+    with mock.patch("tools.adb_gps_bridge.time.time", side_effect=[now_t, now_t]), \
+         mock.patch("tools.adb_gps_bridge.subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=f"{int(now_t) + 1}\n", stderr="")):
+        delta_ok = adb_gps_bridge.check_phone_clock_skew("C:/adb.exe", "SER1", max_skew_sec=5.0)
+    out_ok = capsys.readouterr().out
+    assert delta_ok is not None and abs(delta_ok) <= 5.0
+    assert "Clock difference" in out_ok and "WARNING" not in out_ok
+
+    with mock.patch("tools.adb_gps_bridge.time.time", side_effect=[now_t, now_t]), \
+         mock.patch("tools.adb_gps_bridge.subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=f"{int(now_t) + 14}\n", stderr="")):
+        delta_bad = adb_gps_bridge.check_phone_clock_skew("C:/adb.exe", "SER1", max_skew_sec=5.0)
+    out_bad = capsys.readouterr().out
+    assert delta_bad is not None and delta_bad > 5.0
+    assert "WARNING" in out_bad and "Clock difference" in out_bad

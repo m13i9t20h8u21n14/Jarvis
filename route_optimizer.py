@@ -38,6 +38,7 @@ MAX_STEP_LENGTH_M = 1.0
 DEFAULT_STEP_LENGTH_M = 0.75
 MAX_FIX_AGE_SEC = 10.0
 MAX_FIX_ACCURACY_M = 25.0
+MAX_FUTURE_SKEW_SEC = 5.0
 GEOFENCE_START_SHRINK_M = 10.0
 GEOFENCE_STOP_EXPAND_M = 15.0
 GEOFENCE_CLIP_BUFFER_M = 5.0
@@ -396,11 +397,15 @@ class RouteOptimizer:
             except (ValueError, TypeError):
                 fix_ts = None
 
+        now_epoch = _time.time()
+        if fix_ts is not None and (fix_ts - now_epoch) > MAX_FUTURE_SKEW_SEC:
+            return False, "Waiting for location."
+
         if age is None:
             ref_ts = fix_ts if fix_ts is not None else fix.get("received_at", fix.get("timestamp"))
-            age = max(0.0, _time.time() - float(ref_ts)) if ref_ts is not None else 0.0
+            age = (now_epoch - float(ref_ts)) if ref_ts is not None else 0.0
 
-        if age is None or float(age) > MAX_FIX_AGE_SEC:
+        if age is None or float(age) < -MAX_FUTURE_SKEW_SEC or float(age) > MAX_FIX_AGE_SEC:
             return False, "Waiting for location."
 
         acc = fix.get("accuracy")
