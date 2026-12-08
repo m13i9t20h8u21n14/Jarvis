@@ -10,6 +10,11 @@ from pyproj import Transformer
 from hazard_database import HazardDatabase
 
 try:
+    from gps_receiver import parse_phone_timestamp as _parse_phone_timestamp
+except ImportError:
+    _parse_phone_timestamp = None
+
+try:
     import osmnx as ox
     import networkx as nx
     OSMNX_AVAILABLE = True
@@ -81,6 +86,7 @@ class RouteOptimizer:
         self.nav_active = False
         self.outside_streak = 0
         self._last_checked_fix_key = None
+        self._newest_phone_ts = None
 
         if osm_file and os.path.exists(osm_file):
             self.load_campus_map(osm_file)
@@ -360,14 +366,18 @@ class RouteOptimizer:
     def validate_gps_fix(self, loc):
         """
         Validate a GPS fix returned by get_current_location() or synthetic fix dict/tuple.
+        Enforces fix timestamp age (preferring phone location.timestamp), accuracy <= 25 m,
+        and ignores out-of-order fixes older than the newest accepted fix during active nav.
         Returns (valid: bool, error_message: str | None).
         """
+        import time as _time
+
         if loc is None:
             return False, "Waiting for location."
 
         if isinstance(loc, dict):
             fix = loc
-            age = loc.get("age", 0.0)
+            age = loc.get("age")
         elif hasattr(loc, "fix") and hasattr(loc, "age"):
             fix = loc.fix
             age = loc.age
@@ -379,12 +389,29 @@ class RouteOptimizer:
         if not isinstance(fix, dict) or fix.get("lat") is None or fix.get("lon") is None:
             return False, "Waiting for location."
 
+        fix_ts = _parse_phone_timestamp(fix.get("phone_time")) if _parse_phone_timestamp is not None else None
+        if fix_ts is None and fix.get("fix_time") is not None:
+            try:
+                fix_ts = float(fix["fix_time"])
+            except (ValueError, TypeError):
+                fix_ts = None
+
+        if age is None:
+            ref_ts = fix_ts if fix_ts is not None else fix.get("received_at", fix.get("timestamp"))
+            age = max(0.0, _time.time() - float(ref_ts)) if ref_ts is not None else 0.0
+
         if age is None or float(age) > MAX_FIX_AGE_SEC:
             return False, "Waiting for location."
 
         acc = fix.get("accuracy")
         if acc is None or float(acc) > MAX_FIX_ACCURACY_M:
             return False, "Waiting for location."
+
+        if fix_ts is not None:
+            if self.nav_active and self._newest_phone_ts is not None and fix_ts < self._newest_phone_ts:
+                return False, "Waiting for location."
+            if self._newest_phone_ts is None or fix_ts > self._newest_phone_ts:
+                self._newest_phone_ts = fix_ts
 
         return True, None
 
@@ -431,6 +458,7 @@ class RouteOptimizer:
         self.nav_active = False
         self.outside_streak = 0
         self._last_checked_fix_key = None
+        self._newest_phone_ts = None
 
     def _resolve_destination(self, destination_name):
         """Resolve spoken destination query to a campus building or landmark."""

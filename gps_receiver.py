@@ -3,6 +3,7 @@ import os
 import sys
 import socket
 import urllib.parse
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
 import time
@@ -93,8 +94,75 @@ class LocationResult(tuple):
     def __repr__(self):
         return f"LocationResult(lat={self.lat}, lon={self.lon}, acc={self.accuracy}, age={self.age:.2f}s)"
 
+def parse_phone_timestamp(phone_time):
+    """
+    Parse phone fix timestamp (ISO-8601 string, Unix seconds, or Unix milliseconds)
+    into float UTC epoch seconds, or None if unavailable/unparseable.
+    """
+    if phone_time is None:
+        return None
+    if isinstance(phone_time, (int, float)):
+        val = float(phone_time)
+        if val <= 0:
+            return None
+        return val / 1000.0 if val >= 1e12 else val
+    s = str(phone_time).strip()
+    if not s:
+        return None
+    try:
+        val = float(s)
+        if val <= 0:
+            return None
+        return val / 1000.0 if val >= 1e12 else val
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _effective_fix_timestamp(data):
+    """Return fix timestamp in UTC epoch seconds (preferring phone location.timestamp)."""
+    if not isinstance(data, dict):
+        return None
+    phone_ts = parse_phone_timestamp(data.get("phone_time"))
+    if phone_ts is not None:
+        return phone_ts
+    if data.get("fix_time") is not None:
+        try:
+            return float(data["fix_time"])
+        except (ValueError, TypeError):
+            pass
+    fallback = data.get("received_at", data.get("timestamp"))
+    if fallback is not None:
+        try:
+            return float(fallback)
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
 def save_latest_gps(data, filename=GPS_FILENAME):
-    """Writes GPS data atomically using a temporary file and os.replace."""
+    """
+    Writes GPS data atomically using a temporary file and os.replace.
+    Ignores out-of-order fixes whose timestamp is older than the newest stored fix.
+    Returns True if saved, False if ignored as out-of-order.
+    """
+    if os.path.exists(filename):
+        try:
+            with open(filename, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+            existing_ts = _effective_fix_timestamp(existing)
+            new_ts = _effective_fix_timestamp(data)
+            if existing_ts is not None and new_ts is not None and float(new_ts) < float(existing_ts):
+                return False
+        except Exception:
+            pass
+
     dir_name = os.path.dirname(os.path.abspath(filename))
     tmp_path = os.path.join(dir_name, f".{os.path.basename(filename)}.{os.getpid()}_{time.time_ns()}.tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
@@ -105,7 +173,7 @@ def save_latest_gps(data, filename=GPS_FILENAME):
         for attempt in range(5):
             try:
                 os.replace(tmp_path, filename)
-                return
+                return True
             except PermissionError:
                 if attempt == 4:
                     raise
@@ -116,11 +184,14 @@ def save_latest_gps(data, filename=GPS_FILENAME):
                 os.remove(tmp_path)
             except OSError:
                 pass
+    return True
 
 def get_current_location(filename=GPS_FILENAME, max_age=None):
     """
     Returns the latest fix plus its age in seconds as a LocationResult,
-    or None if no fix has arrived (or if age > max_age when specified).
+    measuring age against the fix's own phone timestamp (falling back to arrival time
+    only if no parseable phone timestamp was provided).
+    Returns None if missing or older than max_age.
     """
     if not os.path.exists(filename):
         return None
@@ -133,14 +204,16 @@ def get_current_location(filename=GPS_FILENAME, max_age=None):
         lon = data.get("lon")
         if lat is None or lon is None:
             return None
-        received_at = data.get("received_at", data.get("timestamp", 0))
+        ref_ts = _effective_fix_timestamp(data)
+        if ref_ts is None:
+            ref_ts = 0.0
         now = time.time()
-        age = max(0.0, now - float(received_at))
+        age = max(0.0, now - float(ref_ts))
         if max_age is not None and age > max_age:
             return None
         data["age"] = age
         return LocationResult(data, age)
-    except Exception as e:
+    except Exception:
         return None
 
 def _extract_param(params, *keys):
@@ -207,6 +280,7 @@ def parse_gps_payload(raw_params):
     if phone_time is not None:
         phone_time = str(phone_time).strip()
 
+    fix_time = parse_phone_timestamp(phone_time)
     received_at = time.time()
 
     return {
@@ -216,8 +290,9 @@ def parse_gps_payload(raw_params):
         "bearing": bearing,
         "speed": speed,
         "phone_time": phone_time,
+        "fix_time": fix_time if fix_time is not None else received_at,
         "received_at": received_at,
-        "timestamp": received_at  # Backward compatibility with hazard_database.py
+        "timestamp": fix_time if fix_time is not None else received_at,
     }
 
 class GPSHandler(BaseHTTPRequestHandler):
@@ -236,9 +311,13 @@ class GPSHandler(BaseHTTPRequestHandler):
         payload = parse_gps_payload(query_params)
 
         if payload is not None:
-            save_latest_gps(payload, filename=self.gps_file)
-            print(f"[GPS Receiver] GET fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
-            self._send_json_response(200, {"status": "success", "method": "GET", "received": payload})
+            saved = save_latest_gps(payload, filename=self.gps_file)
+            if saved:
+                print(f"[GPS Receiver] GET fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
+                self._send_json_response(200, {"status": "success", "method": "GET", "received": payload})
+            else:
+                print(f"[GPS Receiver] Ignored out-of-order GET fix (phone_time={payload.get('phone_time')})")
+                self._send_json_response(200, {"status": "ignored", "reason": "out_of_order", "method": "GET", "received": payload})
         else:
             print(f"[GPS Receiver] Ignored GET (path={self.path})")
             self._send_json_response(400, {"status": "error", "message": "Missing or invalid lat/lon parameters"})
@@ -275,9 +354,13 @@ class GPSHandler(BaseHTTPRequestHandler):
         payload = parse_gps_payload(raw_params)
 
         if payload is not None:
-            save_latest_gps(payload, filename=self.gps_file)
-            print(f"[GPS Receiver] POST fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
-            self._send_json_response(200, {"status": "success", "method": "POST", "received": payload})
+            saved = save_latest_gps(payload, filename=self.gps_file)
+            if saved:
+                print(f"[GPS Receiver] POST fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
+                self._send_json_response(200, {"status": "success", "method": "POST", "received": payload})
+            else:
+                print(f"[GPS Receiver] Ignored out-of-order POST fix (phone_time={payload.get('phone_time')})")
+                self._send_json_response(200, {"status": "ignored", "reason": "out_of_order", "method": "POST", "received": payload})
         else:
             preview = post_data[:200].decode('utf-8', errors='replace')
             print(f"[GPS Receiver] Ignored POST (path={self.path}): {preview}")

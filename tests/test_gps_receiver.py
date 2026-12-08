@@ -4,6 +4,7 @@ import time
 import json
 import subprocess
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -41,27 +42,30 @@ def test_missing_file():
     print("[PASS] Missing file correctly returns None.")
 
 def test_stale_fix():
-    print("\n--- Test 2: Stale fix (> 10 s) ---")
-    stale_timestamp = time.time() - 15.0  # 15 seconds ago (> 10s)
+    print("\n--- Test 2: Stale fix (> 10 s) by phone_time ---")
+    cleanup_test_files()
+    now_t = time.time()
+    stale_timestamp = now_t - 15.0  # 15 seconds ago (> 10s)
+    stale_iso = datetime.fromtimestamp(stale_timestamp, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale_data = {
         "lat": 13.3210,
         "lon": 77.1480,
         "accuracy": 4.5,
         "bearing": 120.0,
         "speed": 1.1,
-        "phone_time": "2026-11-19T16:00:00Z",
-        "received_at": stale_timestamp,
+        "phone_time": stale_iso,
+        "received_at": now_t,  # Arrived just now, but fix itself is 15 s old!
         "timestamp": stale_timestamp
     }
     save_latest_gps(stale_data, filename=TEST_FILE)
 
-    # get_current_location returns the fix plus its age
+    # get_current_location computes age from phone_time, NOT received_at
     loc = get_current_location(filename=TEST_FILE)
     assert loc is not None, "Stale fix must return a LocationResult"
     assert loc.lat == 13.3210
     assert loc.lon == 77.1480
-    assert loc.age >= 14.5, f"Expected age >= 14.5s, got {loc.age:.2f}s"
-    print(f"  Fix age: {loc.age:.2f}s (> 10s confirmed)")
+    assert loc.age >= 14.0, f"Expected age >= 14.0s from phone_time, got {loc.age:.2f}s"
+    print(f"  Fix age (from phone_time): {loc.age:.2f}s (> 10s confirmed even though received_at=now)")
 
     # When max_age=10 is requested, stale fix must return None
     loc_fresh_only = get_current_location(filename=TEST_FILE, max_age=10)
@@ -71,19 +75,26 @@ def test_stale_fix():
     fix_dict, age = loc
     assert isinstance(fix_dict, dict)
     assert age == loc.age
-    print("[PASS] Stale fix (> 10s) verified: age correctly computed and filtered by max_age.")
+    print("[PASS] Stale fix (> 10s) verified: age correctly computed from fix timestamp.")
 
 def test_curl_endpoints():
     print("\n--- Test 3: Live server testing with curl (GET & POST) ---")
+    cleanup_test_files()
     server = start_gps_server(port=TEST_PORT, filename=TEST_FILE, print_urls=False)
     time.sleep(0.5)
 
     try:
+        base_t = time.time() - 3.0
+        t_iso = [
+            datetime.fromtimestamp(base_t + i, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for i in range(4)
+        ]
+
         # A. Test curl GET with query parameters
         print("  -> Testing curl GET (GPSLogger query parameters)...")
         get_url = (
             f"http://127.0.0.1:{TEST_PORT}/?"
-            "lat=13.3215&lon=77.1485&acc=3.5&bearing=90.0&speed=1.2&time=2026-11-19T16:55:00Z"
+            f"lat=13.3215&lon=77.1485&acc=3.5&bearing=90.0&speed=1.2&time={t_iso[0]}"
         )
         res = subprocess.run(["curl", "-s", get_url], capture_output=True, text=True)
         assert res.returncode == 0, f"curl GET failed: {res.stderr}"
@@ -97,8 +108,8 @@ def test_curl_endpoints():
         assert abs(loc.accuracy - 3.5) < 1e-5
         assert abs(loc.bearing - 90.0) < 1e-5
         assert abs(loc.speed - 1.2) < 1e-5
-        assert loc.phone_time == "2026-11-19T16:55:00Z"
-        assert loc.age < 2.0, f"Expected fresh age < 2s, got {loc.age}"
+        assert loc.phone_time == t_iso[0]
+        assert loc.age < 5.0, f"Expected fresh age < 5s, got {loc.age}"
         print(f"  [GET PASS] lat={loc.lat}, lon={loc.lon}, acc={loc.accuracy}m, bearing={loc.bearing}, speed={loc.speed}m/s, age={loc.age:.2f}s")
 
         # B. Test curl POST (JSON payload)
@@ -109,7 +120,7 @@ def test_curl_endpoints():
             "acc": 4.0,
             "bearing": 180.0,
             "speed": 0.8,
-            "time": "2026-11-19T16:55:05Z"
+            "time": t_iso[1]
         })
         res = subprocess.run(
             ["curl", "-s", "-X", "POST", "-H", "Content-Type: application/json", "-d", post_json, f"http://127.0.0.1:{TEST_PORT}/"],
@@ -126,12 +137,12 @@ def test_curl_endpoints():
         assert abs(loc.accuracy - 4.0) < 1e-5
         assert abs(loc.bearing - 180.0) < 1e-5
         assert abs(loc.speed - 0.8) < 1e-5
-        assert loc.phone_time == "2026-11-19T16:55:05Z"
+        assert loc.phone_time == t_iso[1]
         print(f"  [POST JSON PASS] lat={loc.lat}, lon={loc.lon}, acc={loc.accuracy}m, age={loc.age:.2f}s")
 
         # C. Test curl POST (form-urlencoded)
         print("  -> Testing curl POST (form-urlencoded payload)...")
-        form_data = "lat=13.3230&lon=77.1500&acc=2.1&bearing=270.0&speed=1.5&time=2026-11-19T16:55:10Z"
+        form_data = f"lat=13.3230&lon=77.1500&acc=2.1&bearing=270.0&speed=1.5&time={t_iso[2]}"
         res = subprocess.run(
             ["curl", "-s", "-X", "POST", "-d", form_data, f"http://127.0.0.1:{TEST_PORT}/"],
             capture_output=True, text=True
@@ -154,7 +165,7 @@ def test_curl_endpoints():
         traccar_json = json.dumps({
             "device_id": "test-phone",
             "location": {
-                "timestamp": "2026-12-08T11:55:00Z",
+                "timestamp": t_iso[3],
                 "coords": {
                     "latitude": 13.3240,
                     "longitude": 77.1510,

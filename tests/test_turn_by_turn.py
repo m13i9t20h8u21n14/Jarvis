@@ -6,13 +6,15 @@ import random
 import shutil
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from gps_receiver import LocationResult
+from gps_receiver import LocationResult, get_current_location, parse_gps_payload, save_latest_gps
 from config_manager import get_nav_tuning
 from route_optimizer import RouteOptimizer
 from turn_by_turn import (
@@ -477,6 +479,98 @@ def test_gadduge_fuzzy_match_specific_vs_ambiguous():
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_buffered_stale_and_out_of_order_burst():
+    """
+    A burst of 5 buffered fixes 2-10 minutes old (including out-of-order arrivals)
+    followed by 1 fresh fix: only the fresh fix reaches navigation, with zero cues from old ones.
+    """
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    mg_lat, mg_lon = ro.main_gate
+
+    for NavCls in (TurnByTurnNavigator, CoreTurnByTurnNavigator):
+        tmp_dir = tempfile.mkdtemp(prefix="nav_burst_")
+        try:
+            gps_file = os.path.join(tmp_dir, "latest_gps.json")
+            nav = NavCls(
+                ro,
+                step_length=0.75,
+                destinations_path=str(PROJECT_ROOT / "destinations.json"),
+                log_path=os.path.join(tmp_dir, "nav_log.csv"),
+            )
+
+            base_now = time.time()
+            # Start route with a fresh fix 2 s ago at Main Gate
+            start_payload = parse_gps_payload({
+                "location": {
+                    "timestamp": datetime.fromtimestamp(base_now - 2.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "coords": {"latitude": mg_lat, "longitude": mg_lon, "accuracy": 4.0, "speed": 1.2, "heading": 86.0},
+                }
+            })
+            assert save_latest_gps(start_payload, filename=gps_file) is True
+            start_loc = get_current_location(filename=gps_file)
+            handled, msgs = nav.handle_command("take me to dining hall", loc=start_loc, now=base_now)
+            assert handled and msgs[0].startswith("Dining Hall.") and nav.active, (NavCls.__name__, msgs)
+
+            poly = nav.route_details["polyline_coords"]
+            # Sample points down the route (~40 m, ~130 m, turn zone, etc.)
+            track = build_recorded_track(poly, ro, step_speed=1.2, noise_m=0.0, seed=1)
+
+            # Separate file simulates Traccar Client uploading 5 buffered fixes 2-10 min old
+            # (with out-of-order timestamps: -10m, -6m, -8m, -4m, -2m) right NOW
+            burst_file = os.path.join(tmp_dir, "burst_latest_gps.json")
+            buffered_offsets_sec = [600.0, 360.0, 480.0, 240.0, 120.0]
+            burst_cues = []
+            for idx_off, age_sec in enumerate(buffered_offsets_sec):
+                pt_lat, pt_lon, _t, spd, brg = track[min(len(track) - 1, (idx_off + 1) * 35)]
+                raw_pkt = {
+                    "location": {
+                        "timestamp": datetime.fromtimestamp(base_now - age_sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "coords": {"latitude": pt_lat, "longitude": pt_lon, "accuracy": 4.0, "speed": spd, "heading": brg},
+                    }
+                }
+                parsed = parse_gps_payload(raw_pkt)
+                saved = save_latest_gps(parsed, filename=burst_file)
+                if age_sec == 480.0:
+                    # -8m arrived AFTER -6m -> must be ignored as out-of-order
+                    assert saved is False
+                loc = get_current_location(filename=burst_file)
+                assert loc is not None and loc.age >= 115.0
+                valid, _err = ro.validate_gps_fix(loc)
+                assert valid is False
+                evs = nav.update(loc, now=base_now, hazard_active=False)
+                burst_cues.extend(evs)
+
+            assert burst_cues == [], f"Buffered 2-10 min old fixes must NOT trigger nav cues: {burst_cues}"
+
+            # Also test out-of-order rejection directly against the active nav's fresh state
+            older_direct = parse_gps_payload({
+                "location": {
+                    "timestamp": datetime.fromtimestamp(base_now - 3.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "coords": {"latitude": track[150][0], "longitude": track[150][1], "accuracy": 4.0, "speed": 1.2, "heading": 90.0},
+                }
+            })
+            # save_latest_gps against gps_file (whose newest accepted fix is base_now - 5s): first push fresh base_now, then -3s
+            fresh_lat, fresh_lon, _ft, fspd, fbrg = track[40]
+            fresh_pkt = parse_gps_payload({
+                "location": {
+                    "timestamp": datetime.fromtimestamp(base_now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "coords": {"latitude": fresh_lat, "longitude": fresh_lon, "accuracy": 4.0, "speed": fspd, "heading": fbrg},
+                }
+            })
+            assert save_latest_gps(fresh_pkt, filename=gps_file) is True
+            # Out-of-order older fix (-3s) arriving after fresh (0s) must be ignored
+            assert save_latest_gps(older_direct, filename=gps_file) is False
+
+            fresh_loc = get_current_location(filename=gps_file)
+            assert fresh_loc is not None and fresh_loc.age < 5.0
+            assert ro.validate_gps_fix(fresh_loc)[0] is True
+            fresh_evs = nav.update(fresh_loc, now=base_now + 25.0, hazard_active=False)
+            assert len(fresh_evs) == 1 and "Continue straight." in fresh_evs[0][1], (NavCls.__name__, fresh_evs)
+        finally:
+            nav.stop()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_commands_aliases_and_disambiguation()
     test_manoeuvre_classification_and_heading_and_stationary()
@@ -486,4 +580,5 @@ if __name__ == "__main__":
     test_nav_logger_rotation_retention_and_session_id()
     test_route_length_consistency_last_leg_and_arrival()
     test_gadduge_fuzzy_match_specific_vs_ambiguous()
+    test_buffered_stale_and_out_of_order_burst()
     print("\nALL TURN-BY-TURN NAVIGATION TESTS PASSED!")
