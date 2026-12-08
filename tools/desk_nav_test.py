@@ -5,13 +5,16 @@ with no camera, YOLO, or microphone required.
 """
 
 import csv
+import io
 import os
 import re
 import sys
 import tempfile
 import time
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("YOLO_CONFIG_DIR", tempfile.gettempdir())
 
@@ -20,9 +23,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import assistant
+from config_manager import get_nav_tuning
 from gps_receiver import GPS_FILENAME, get_current_location, start_gps_server
-from route_optimizer import RouteOptimizer
-from tools.simulate_walk import _resample_polyline_1hz, post_traccar_fix, run_simulation
+from route_optimizer import MAX_FIX_ACCURACY_M, MAX_FIX_AGE_SEC, RouteOptimizer
+from tools.adb_gps_bridge import check_phone_clock_skew
+from tools.simulate_walk import post_traccar_fix, run_simulation
 from turn_by_turn_core import NAV_LOG_HEADERS, TurnByTurnNavigator, haversine_m
 
 
@@ -76,21 +81,35 @@ def run_walk_scenario(
     fast=True,
     port=8081,
     seed=42,
-    use_wall_age_check=False,
 ):
     """
-    Run one simulated walk through HTTP POST -> latest_gps.json -> get_current_location()
+    Run one simulated walk through HTTP POST -> 127.0.0.1:8081 -> latest_gps.json -> get_current_location()
     -> navigator.handle_command + navigator.update().
     """
     nav.stop()
+    if os.path.exists(GPS_FILENAME):
+        try:
+            os.remove(GPS_FILENAME)
+        except OSError:
+            pass
+
     base_epoch = time.time()
     cues = []
     cache_hits = []
     cache_misses = []
     started = [False]
-    finished = [False]
     geofence_stopped_after_2_outside = [True]
-    dropout_checks = {"stale_seen": False, "wrong_cue_while_stale": False, "recovered": False}
+    checks = {
+        "stale_seen": False,
+        "stale_err": None,
+        "wrong_cue_while_stale": False,
+        "recovered": False,
+        "burst_cues": 0,
+        "burst_accepted": 0,
+        "future_ignored": False,
+        "premature_arrival": False,
+        "start_errors": [],
+    }
     outside_fix_count = [0]
 
     def _emit_spoken(ev_type, msg, sim_t, dist_left_m):
@@ -105,32 +124,54 @@ def run_walk_scenario(
         cache_misses.extend(m)
         print(f"  [TTS t={sim_t:5.1f}s dist={dist_left_m:5.1f}m {ev_type:13s}] {msg}", flush=True)
 
-    # First post initial fix OR wait for callback on fix 0 to send voice command through route_user_command
-    def on_fix(idx, ev, dist_left_m, fix_epoch):
-        # Verify dropout handling cleanly before post-dropout fix triggers update
-        if ev["phase"] == "resume_after_dropout":
-            # Poll right BEFORE posting? No, on_fix runs right after post_traccar_fix; check stale logic right inside pause?
-            pass
+    def on_pause(_idx, ev, sim_now):
+        print(f"  [Gap] Waiting {ev['pause_s']:.1f}s with no new fixes...", flush=True)
+        stale_loc = get_current_location()
+        valid_stale, stale_err = ro.validate_gps_fix(stale_loc)
+        checks["stale_seen"] = (not valid_stale) and (stale_err == "Waiting for location.")
+        checks["stale_err"] = stale_err
+        ev_during_stale = nav.update(stale_loc, now=sim_now, hazard_active=False)
+        if ev_during_stale:
+            checks["wrong_cue_while_stale"] = True
+        print(f"  [Gap check] valid={valid_stale} err={stale_err!r} events_while_stale={ev_during_stale}", flush=True)
+
+    def on_fix(idx, ev, dist_left_m, sim_epoch):
+        resp_status = (ev.get("last_post_resp") or {}).get("status")
+        if ev["phase"] in ("buffered_burst", "usb_buffered_burst"):
+            if resp_status == "success":
+                checks["burst_accepted"] += 1
+        elif ev["phase"] == "future_fix":
+            checks["future_ignored"] = (resp_status == "ignored")
 
         loc = get_current_location()
         if loc is None:
+            if not started[0] and ev["phase"] == "clock_skew_behind":
+                route_target, route_payload = assistant.route_user_command(dest_cmd, nav, loc=None)
+                checks["start_errors"].extend(route_payload)
             return True
 
-        now_ts = _parse_phone_epoch(loc.phone_time) or fix_epoch
+        now_ts = sim_epoch
 
         if not started[0]:
             route_target, route_payload = assistant.route_user_command(dest_cmd, nav, loc=loc)
             assert route_target == "nav", f"Expected nav routing for {dest_cmd!r}, got {route_target}"
             for msg in route_payload:
                 _emit_spoken("start", msg, ev["sim_t"], dist_left_m)
-            started[0] = True
+                if not nav.active:
+                    checks["start_errors"].append(msg)
+            if nav.active:
+                started[0] = True
             return True
 
         events = nav.update(loc, now=now_ts, hazard_active=False)
         for ev_type, msg, _allow_net in events:
             _emit_spoken(ev_type, msg, ev["sim_t"], dist_left_m)
-            if ev["phase"] == "resume_after_dropout" or ev["phase"] == "post_dropout":
-                dropout_checks["recovered"] = True
+            if ev["phase"] in ("buffered_burst", "usb_buffered_burst"):
+                checks["burst_cues"] += 1
+            if ev["phase"] == "future_fix" and ev_type == "arrival":
+                checks["premature_arrival"] = True
+            if ev["phase"] in ("resume_after_dropout", "post_dropout", "post_reconnect") and nav.ro.validate_gps_fix(loc)[0]:
+                checks["recovered"] = True
 
         if scenario == "geofence_exit":
             if ev["phase"] == "outside_transient":
@@ -141,54 +182,10 @@ def run_walk_scenario(
                 if not nav.active:
                     geofence_stopped_after_2_outside[0] = False
 
-        if not nav.active and scenario not in ("gps_jitter",):
-            finished[0] = True
-            if scenario in ("happy_path", "off_route"):
+        if not nav.active and scenario not in ("gps_jitter", "clock_skew"):
+            if scenario in ("happy_path", "off_route", "buffered_burst", "usb_reconnect", "future_fix"):
                 return False
         return True
-
-    # For gps_dropout, run pre-dropout, pause > 10s checking get_current_location() expires, then resume
-    if scenario == "gps_dropout":
-        # Custom wrapper using run_simulation's points split at pause_s
-        from tools.simulate_walk import build_scenario_fixes, post_traccar_fix
-        mg = ro.main_gate
-        details, events = build_scenario_fixes(
-            ro, nav.destinations, mg, dest_query, speed_mps=1.2, noise_m=noise_m, accuracy_m=accuracy, scenario="gps_dropout", seed=seed
-        )
-        t_epoch0 = time.time()
-        interval_s = 0.1 if fast else 1.0
-        for idx, ev in enumerate(events):
-            if ev["pause_s"] > 0:
-                print(f"  [Dropout] Waiting {ev['pause_s']:.1f}s with no new fixes...", flush=True)
-                time.sleep(ev["pause_s"])
-                stale_loc = get_current_location()
-                valid_stale, stale_err = ro.validate_gps_fix(stale_loc)
-                dropout_checks["stale_seen"] = (not valid_stale) and (stale_err == "Waiting for location.")
-                ev_during_stale = nav.update(stale_loc, now=t_epoch0 + ev["sim_t"], hazard_active=False)
-                if ev_during_stale:
-                    dropout_checks["wrong_cue_while_stale"] = True
-                print(f"  [Dropout check] valid={valid_stale} err={stale_err!r} events_while_stale={ev_during_stale}", flush=True)
-
-            fix_epoch = t_epoch0 + ev["sim_t"]
-            ts_iso = datetime.fromtimestamp(fix_epoch, tz=__import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            dist_left_m = haversine_m(ev["true_lat"], ev["true_lon"], details["target_lat"], details["target_lon"])
-            post_traccar_fix(f"http://localhost:{port}", ev["lat"], ev["lon"], ev["accuracy"], ev["speed"], ev["bearing"], ts_iso)
-            loc = get_current_location()
-            now_ts = _parse_phone_epoch(loc.phone_time) or fix_epoch
-            if not started[0]:
-                route_target, route_payload = assistant.route_user_command(dest_cmd, nav, loc=loc)
-                for msg in route_payload:
-                    _emit_spoken("start", msg, ev["sim_t"], dist_left_m)
-                started[0] = True
-            else:
-                nav_evs = nav.update(loc, now=now_ts, hazard_active=False)
-                for ev_t, msg, _ in nav_evs:
-                    _emit_spoken(ev_t, msg, ev["sim_t"], dist_left_m)
-                if ev["phase"] in ("resume_after_dropout", "post_dropout") and nav.ro.validate_gps_fix(loc)[0]:
-                    dropout_checks["recovered"] = True
-            if idx + 1 < len(events):
-                time.sleep(interval_s)
-        return details, cues, cache_hits, cache_misses, geofence_stopped_after_2_outside[0], dropout_checks
 
     details, _events = run_simulation(
         dest=dest_query,
@@ -198,12 +195,13 @@ def run_walk_scenario(
         accuracy=accuracy,
         scenario=scenario,
         fast=fast,
-        url=f"http://localhost:{port}",
+        url=f"http://127.0.0.1:{port}",
         seed=seed,
         on_fix_sent=on_fix,
         base_epoch=base_epoch,
+        on_pause=on_pause,
     )
-    return details, cues, cache_hits, cache_misses, geofence_stopped_after_2_outside[0], dropout_checks
+    return details, cues, cache_hits, cache_misses, geofence_stopped_after_2_outside[0], checks
 
 
 def run_all_scenarios():
@@ -314,15 +312,20 @@ def run_all_scenarios():
         # 6. fuzzy_dest
         print("\n=== Scenario 6: fuzzy_dest ===")
         nav.stop()
+        if os.path.exists(GPS_FILENAME):
+            try:
+                os.remove(GPS_FILENAME)
+            except OSError:
+                pass
         mg_lat, mg_lon = ro.main_gate
         post_traccar_fix(
-            "http://localhost:8081",
+            "http://127.0.0.1:8081",
             mg_lat,
             mg_lon,
             8.0,
             0.0,
             0.0,
-            datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         )
         loc_mg = get_current_location()
         fuzzy_cases = [
@@ -350,18 +353,97 @@ def run_all_scenarios():
                 fuzzy_ok = False
         results.append(("6. fuzzy_dest", "PASS" if fuzzy_ok else "FAIL", f"{matched_count}/{len(fuzzy_cases)} queries matched/disambiguated or returned 'not found' cleanly"))
 
-        # 7. tts_cache
+        # 7. tts_cache (moved check later? No — also run scenarios 8-12 and include their TTS hits/misses!)
+        # 8. buffered_burst
+        print("\n=== Scenario 8: buffered_burst ===")
+        _det8, cues8, h8, m8, _, chk8 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="buffered_burst", fast=True, seed=81)
+        all_tts_hits.extend(h8)
+        all_tts_misses.extend(m8)
+        arrived8 = any(c["ev_type"] == "arrival" for c in cues8)
+        ok8 = (chk8["burst_cues"] == 0) and (chk8["burst_accepted"] == 0) and arrived8 and (not nav.active)
+        results.append(("8. buffered_burst", "PASS" if ok8 else "FAIL", f"old_accepted={chk8['burst_accepted']}/10, burst_cues={chk8['burst_cues']}, arrived={arrived8}"))
+
+        # 9. usb_reconnect
+        print("\n=== Scenario 9: usb_reconnect ===")
+        _det9, cues9, h9, m9, _, chk9 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="usb_reconnect", fast=True, seed=91)
+        all_tts_hits.extend(h9)
+        all_tts_misses.extend(m9)
+        arrived9 = any(c["ev_type"] == "arrival" for c in cues9)
+        ok9 = (
+            chk9["stale_seen"]
+            and (not chk9["wrong_cue_while_stale"])
+            and (chk9["burst_cues"] == 0)
+            and chk9["recovered"]
+            and arrived9
+            and (not nav.active)
+        )
+        results.append((
+            "9. usb_reconnect",
+            "PASS" if ok9 else "FAIL",
+            f"gap_waiting={chk9['stale_seen']}, burst_cues={chk9['burst_cues']}, recovered={chk9['recovered']}, arrived={arrived9}",
+        ))
+
+        # 10. future_fix
+        print("\n=== Scenario 10: future_fix ===")
+        _det10, cues10, h10, m10, _, chk10 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="future_fix", fast=True, seed=101)
+        all_tts_hits.extend(h10)
+        all_tts_misses.extend(m10)
+        arrived10 = any(c["ev_type"] == "arrival" for c in cues10)
+        ok10 = chk10["future_ignored"] and (not chk10["premature_arrival"]) and arrived10 and (not nav.active)
+        results.append(("10. future_fix", "PASS" if ok10 else "FAIL", f"future_rejected={chk10['future_ignored']}, premature_arrival={chk10['premature_arrival']}, arrived={arrived10}"))
+
+        # 11. clock_skew (phone clock 30s behind)
+        print("\n=== Scenario 11: clock_skew ===")
+        skew_buf = io.StringIO()
+        now_t = time.time()
+        with mock.patch("tools.adb_gps_bridge.time.time", side_effect=[now_t, now_t]), \
+             mock.patch("tools.adb_gps_bridge.subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=f"{int(now_t) - 30}\n", stderr="")), \
+             redirect_stdout(skew_buf):
+            delta_s = check_phone_clock_skew("adb.exe", "SIM", max_skew_sec=5.0)
+        skew_out = skew_buf.getvalue().strip()
+        print(f"  {skew_out}")
+        _det11, cues11, h11, m11, _, chk11 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="clock_skew", fast=True, seed=111)
+        all_tts_hits.extend(h11)
+        all_tts_misses.extend(m11)
+        warned_skew = (delta_s is not None and abs(delta_s) > 5.0 and "WARNING" in skew_out)
+        rejected_skew = bool(chk11["start_errors"]) and all(m == "Waiting for location." for m in chk11["start_errors"]) and (not nav.active)
+        ok11 = warned_skew and rejected_skew
+        results.append(("11. clock_skew", "PASS" if ok11 else "FAIL", f"delta={delta_s:.1f}s warned={warned_skew}, nav_reply={chk11['start_errors'][:1]}"))
+
+        # 12. kalyani_safety
+        print("\n=== Scenario 12: kalyani_safety ===")
+        tuning = get_nav_tuning()
+        has_water_cfg = ("water_caution_radius_m" in tuning) and (tuning["water_caution_radius_m"] == 25.0)
+        k_cues = kalyani_happy_cues[2] if kalyani_happy_cues else []
+        early_cue = next((c for c in k_cues if "Water tank ahead in about 20 steps, slow down." in c["text"]), None)
+        stop_cue = next((c for c in k_cues if "Caution: water tank ahead. Stop here." in c["text"]), None)
+        ok12 = has_water_cfg and (early_cue is not None) and (stop_cue is not None) and (stop_cue["dist_left_m"] <= 25.0)
+        results.append((
+            "12. kalyani_safety",
+            "PASS" if ok12 else "NOT READY",
+            f"water_radius={tuning.get('water_caution_radius_m')}m, early@dist={early_cue['dist_left_m'] if early_cue else None}m, stop@dist={stop_cue['dist_left_m'] if stop_cue else None}m",
+        ))
+
+        # 7. tts_cache (aggregate across all scenarios)
         unique_misses = sorted(set(all_tts_misses))
         ok7 = (len(all_tts_hits) > 0) and (len(unique_misses) == 0)
-        results.append((
+        # Insert 7 right after 6 so table is ordered 1..12
+        results.insert(6, (
             "7. tts_cache",
             "PASS" if ok7 else "FAIL",
             f"cache_hits={len(all_tts_hits)}, cache_misses={len(unique_misses)} ({unique_misses})",
         ))
 
-        print("\n================ DESK NAVIGATION SCENARIO REPORT ================")
+        print("\n================ DESK NAVIGATION SCENARIO REPORT (1-12) ================")
         for name, status, reason in results:
-            print(f"{name:18s} | {status:4s} | {reason}")
+            print(f"{name:18s} | {status:9s} | {reason}")
+
+        print(
+            f"\n[Config] arrival_radius_meters={tuning['arrival_radius_m']}, "
+            f"turn_now_distance_meters={tuning['turn_now_distance_m']}, "
+            f"water_caution_radius_meters={tuning['water_caution_radius_m']}, "
+            f"max_fix_accuracy_m={MAX_FIX_ACCURACY_M}, max_fix_age_sec={MAX_FIX_AGE_SEC}"
+        )
 
         if sample_happy_cues is not None:
             q_name, det, cues = sample_happy_cues

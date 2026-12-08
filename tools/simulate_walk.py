@@ -143,7 +143,7 @@ def build_scenario_fixes(
     events = []
     sim_t = 0.0
 
-    def _add_point(t_lat, t_lon, brg, acc, spd=speed_mps, n_m=noise_m, pause_s=0.0, phase="walk"):
+    def _add_point(t_lat, t_lon, brg, acc, spd=speed_mps, n_m=noise_m, pause_s=0.0, phase="walk", ts_offset_s=None):
         nonlocal sim_t
         if n_m > 0:
             ang = rng.uniform(0.0, 2.0 * math.pi)
@@ -162,6 +162,7 @@ def build_scenario_fixes(
             "sim_t": sim_t,
             "pause_s": float(pause_s),
             "phase": phase,
+            "ts_offset_s": ts_offset_s,
         })
         sim_t += 1.0
 
@@ -247,6 +248,70 @@ def build_scenario_fixes(
             _add_point(lat, lon, brg, acc=accuracy_m, n_m=0.0 if is_last else noise_m, phase="post_dropout")
         return details, events
 
+    if scenario == "buffered_burst":
+        split = max(10, len(base_pts) // 3)
+        for idx, (lat, lon, brg) in enumerate(base_pts[:split]):
+            _add_point(lat, lon, brg, acc=accuracy_m, n_m=0.0 if idx == 0 else noise_m, phase="pre_burst")
+        # 10 buffered fixes 2-30 minutes old arriving out of order
+        burst_offsets = [-1800.0, -720.0, -1500.0, -300.0, -1080.0, -120.0, -1320.0, -480.0, -900.0, -180.0]
+        for b_idx, off_s in enumerate(burst_offsets):
+            pt_idx = min(len(base_pts) - 1, split + 20 + b_idx * 15)
+            b_lat, b_lon, b_brg = base_pts[pt_idx]
+            _add_point(b_lat, b_lon, b_brg, acc=4.0, n_m=0.0, phase="buffered_burst", ts_offset_s=off_s)
+        for idx, (lat, lon, brg) in enumerate(base_pts[split:]):
+            is_last = idx == (len(base_pts) - split - 1)
+            _add_point(lat, lon, brg, acc=accuracy_m, n_m=0.0 if is_last else noise_m, phase="post_burst")
+        return details, events
+
+    if scenario == "usb_reconnect":
+        mid = max(10, len(base_pts) // 2)
+        for idx, (lat, lon, brg) in enumerate(base_pts[:mid]):
+            _add_point(lat, lon, brg, acc=accuracy_m, n_m=0.0 if idx == 0 else noise_m, phase="pre_unplug")
+        # 20 s USB cable unplug gap, then 5 buffered fixes, then fresh resume
+        burst_offsets = [-300.0, -180.0, -240.0, -120.0, -150.0]
+        for b_idx, off_s in enumerate(burst_offsets):
+            pt_idx = min(len(base_pts) - 1, mid + 10 + b_idx * 10)
+            b_lat, b_lon, b_brg = base_pts[pt_idx]
+            _add_point(
+                b_lat,
+                b_lon,
+                b_brg,
+                acc=4.0,
+                n_m=0.0,
+                pause_s=20.0 if b_idx == 0 else 0.0,
+                phase="usb_buffered_burst",
+                ts_offset_s=off_s,
+            )
+        sim_t += 19.0
+        for idx, (lat, lon, brg) in enumerate(base_pts[mid:]):
+            is_last = idx == (len(base_pts) - mid - 1)
+            _add_point(lat, lon, brg, acc=accuracy_m, n_m=0.0 if is_last else noise_m, phase="post_reconnect")
+        return details, events
+
+    if scenario == "future_fix":
+        split = max(10, len(base_pts) // 3)
+        for idx, (lat, lon, brg) in enumerate(base_pts[:split]):
+            _add_point(lat, lon, brg, acc=accuracy_m, n_m=0.0 if idx == 0 else noise_m, phase="pre_future")
+        # One fix timestamped 60 s in the future right on target (would trigger false arrival if accepted)
+        _add_point(
+            details["target_lat"],
+            details["target_lon"],
+            0.0,
+            acc=4.0,
+            n_m=0.0,
+            phase="future_fix",
+            ts_offset_s=60.0,
+        )
+        for idx, (lat, lon, brg) in enumerate(base_pts[split:]):
+            is_last = idx == (len(base_pts) - split - 1)
+            _add_point(lat, lon, brg, acc=accuracy_m, n_m=0.0 if is_last else noise_m, phase="post_future")
+        return details, events
+
+    if scenario == "clock_skew":
+        for idx, (lat, lon, brg) in enumerate(base_pts[:15]):
+            _add_point(lat, lon, brg, acc=accuracy_m, n_m=0.0, phase="clock_skew_behind", ts_offset_s=-30.0)
+        return details, events
+
     raise ValueError(f"Unknown scenario '{scenario}'")
 
 
@@ -324,12 +389,13 @@ def run_simulation(
     accuracy=8.0,
     scenario="happy_path",
     fast=False,
-    url="http://localhost:8081",
+    url="http://127.0.0.1:8081",
     graph_path=None,
     destinations_path=None,
     seed=42,
     on_fix_sent=None,
     base_epoch=None,
+    on_pause=None,
 ):
     graph_path = str(graph_path or (PROJECT_ROOT / "campus_graph.json"))
     destinations_path = str(destinations_path or (PROJECT_ROOT / "destinations.json"))
@@ -354,6 +420,7 @@ def run_simulation(
 
     interval_s = 0.1 if fast else 1.0
     t_epoch0 = float(base_epoch) if base_epoch is not None else time.time()
+    last_phone_epoch = 0.0
 
     print(
         f"[SimWalk] scenario={scenario} dest='{details['destination']}' "
@@ -363,11 +430,22 @@ def run_simulation(
 
     for idx, ev in enumerate(events):
         if ev["pause_s"] > 0:
-            print(f"[SimWalk] Sleeping {ev['pause_s']:.1f}s for GPS dropout test...", flush=True)
+            print(f"[SimWalk] Sleeping {ev['pause_s']:.1f}s for gap/disconnect test...", flush=True)
             time.sleep(ev["pause_s"])
+            if on_pause is not None:
+                on_pause(idx, ev, t_epoch0 + ev["sim_t"])
 
-        fix_epoch = t_epoch0 + ev["sim_t"]
-        ts_iso = datetime.fromtimestamp(fix_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Send current wall-clock phone timestamps (or explicit offset for anomaly scenarios)
+        # so fast 10x playback stays within real-time freshness bounds.
+        now_wall = time.time()
+        if ev.get("ts_offset_s") is not None:
+            phone_epoch = now_wall + float(ev["ts_offset_s"])
+        else:
+            phone_epoch = now_wall if now_wall > last_phone_epoch else (last_phone_epoch + 0.001)
+            last_phone_epoch = phone_epoch
+
+        sim_epoch = t_epoch0 + ev["sim_t"]
+        ts_iso = datetime.fromtimestamp(phone_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         dist_left_m = haversine_m(ev["true_lat"], ev["true_lon"], details["target_lat"], details["target_lon"])
 
         resp = post_traccar_fix(
@@ -379,6 +457,8 @@ def run_simulation(
             bearing=ev["bearing"],
             timestamp_iso=ts_iso,
         )
+        ev["last_post_resp"] = resp
+        ev["phone_epoch"] = phone_epoch
         print(
             f"[SimWalk {idx+1:3d}/{len(events):3d}] t={ev['sim_t']:5.1f}s phase={ev['phase']:20s} "
             f"lat={ev['lat']:.6f} lon={ev['lon']:.6f} acc={ev['accuracy']:.1f}m "
@@ -386,7 +466,7 @@ def run_simulation(
             flush=True,
         )
         if on_fix_sent is not None:
-            keep_going = on_fix_sent(idx, ev, dist_left_m, fix_epoch)
+            keep_going = on_fix_sent(idx, ev, dist_left_m, sim_epoch)
             if keep_going is False:
                 break
 
@@ -406,11 +486,21 @@ def parse_args(argv=None):
     parser.add_argument(
         "--scenario",
         default="happy_path",
-        choices=["happy_path", "off_route", "gps_jitter", "geofence_exit", "gps_dropout"],
+        choices=[
+            "happy_path",
+            "off_route",
+            "gps_jitter",
+            "geofence_exit",
+            "gps_dropout",
+            "buffered_burst",
+            "usb_reconnect",
+            "future_fix",
+            "clock_skew",
+        ],
         help="Walk scenario preset",
     )
     parser.add_argument("--fast", action="store_true", help="10x time speed-up (0.1s per simulated second)")
-    parser.add_argument("--url", default="http://localhost:8081", help="Target gps_receiver URL")
+    parser.add_argument("--url", default="http://127.0.0.1:8081", help="Target gps_receiver URL")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for jitter")
     return parser.parse_args(argv)
 
