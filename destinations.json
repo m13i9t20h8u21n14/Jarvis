@@ -19,6 +19,7 @@
       "aliases": [
         "dining hall",
         "dining",
+        "food hall",
         "mess",
         "canteen",
         "prasada",
@@ -142,7 +143,8 @@
         "sri uddaneshwara samudaya bhavana",
         "uddaneshwara samudaya bhavan",
         "bhavana",
-        "bhavan"
+        "bhavan",
+        "community hall"
       ],
       "vosk_aliases": [
         "some day a bhavan",
@@ -160,6 +162,7 @@
       "type": "building",
       "aliases": [
         "guest house",
+        "guest lodge",
         "gosala guest house",
         "mutt guest house",
         "gosala siddeshwara guest house",
@@ -185,7 +188,9 @@
         "mantapa",
         "mandapa",
         "kalyana hall",
-        "marriage hall"
+        "marriage hall",
+        "wedding hall",
+        "function hall"
       ],
       "vosk_aliases": [
         "calais man top a",
@@ -227,6 +232,7 @@
         "kalyani",
         "kalyani pond",
         "pond",
+        "water tank",
         "pushkarini",
         "temple tank"
       ],

@@ -258,6 +258,14 @@ def test_every_destination_reachable_via_vosk_alone(tmp_path):
         ("18_gadduge_soundalike_2.wav", "Shri Atavi Shivayogi Gadduge"),
         ("19_kalyana_mantapa_soundalike.wav", "Kalyana Mantapa"),
         ("20_siddalingeshwara_high_school.wav", "High School"),
+        ("21_en_dining_food_hall.wav", "Dining Hall"),
+        ("22_en_dining.wav", "Dining Hall"),
+        ("23_en_wedding_hall.wav", "Kalyana Mantapa"),
+        ("24_en_function_hall.wav", "Kalyana Mantapa"),
+        ("25_en_community_hall.wav", "Samudaya Bhavana"),
+        ("26_en_guest_lodge.wav", "Guest House"),
+        ("27_en_pond.wav", "Kalyani"),
+        ("28_en_water_tank.wav", "Kalyani"),
     ]
 
     assert ve.vosk_yesno_rec is not None
@@ -289,13 +297,36 @@ def test_every_destination_reachable_via_vosk_alone(tmp_path):
 
 
 def test_vosk_aliases_collision_free_and_no_somebody():
-    """Verify 'somebody' is removed and zero vosk_aliases collide (shared words or 1-word-apart)."""
+    """
+    Verify 'somebody' is removed, restored plain-English aliases are present, and no
+    vosk_aliases or restored aliases collide on DISTINCTIVE words (ignoring generic words).
+    """
     with open(PROJECT_ROOT / "destinations.json", "r", encoding="utf-8") as f:
         destinations = json.load(f)["destinations"]
 
-    stop_words = {"to", "the", "a", "an", "for", "of", "and", "or", "in", "at", "sri", "shri", "main"}
+    generic_words = {
+        "hall", "house", "school", "gate", "office", "centre", "center", "room",
+        "the", "sri", "shri", "to", "a", "an", "for", "of", "and", "or", "in", "at", "main",
+    }
+
+    restored_expected = {
+        "Dining Hall": {"food hall", "dining"},
+        "Kalyana Mantapa": {"wedding hall", "function hall"},
+        "Samudaya Bhavana": {"community hall"},
+        "Guest House": {"guest lodge"},
+        "Kalyani": {"pond", "water tank"},
+    }
+    by_name = {d["spoken_name"]: d for d in destinations}
+    for place, expected_aliases in restored_expected.items():
+        actual_aliases = set(by_name[place].get("aliases", []))
+        assert expected_aliases.issubset(actual_aliases), (place, expected_aliases - actual_aliases)
+
+    def _distinctive(phrase):
+        return [w for w in phrase.lower().strip().split() if w not in generic_words]
 
     def _one_word_apart(w1, w2):
+        if not w1 or not w2:
+            return False
         if w1 == w2:
             return True
         if abs(len(w1) - len(w2)) > 1:
@@ -319,32 +350,34 @@ def test_vosk_aliases_collision_free_and_no_somebody():
 
     rows = []
     word_owners = {}
+    restored_flat = {p for ps in restored_expected.values() for p in ps}
     for entry in destinations:
         name = entry["spoken_name"]
         if name == "Shivakumar Swamiji Gadduge":
             assert "somebody" not in entry.get("vosk_aliases", [])
         for kind in ("aliases", "vosk_aliases"):
             for ph in entry.get(kind, []):
-                words = ph.lower().strip().split()
-                rows.append((name, kind, ph.lower().strip(), words))
-                if kind == "vosk_aliases":
-                    for w in set(words):
-                        if w not in stop_words:
-                            word_owners.setdefault(w, set()).add(name)
+                ph_l = ph.lower().strip()
+                d_words = _distinctive(ph_l)
+                is_checked = (kind == "vosk_aliases") or (ph_l in restored_flat)
+                rows.append((name, kind, ph_l, d_words, is_checked))
+                if is_checked:
+                    for w in set(d_words):
+                        word_owners.setdefault(w, set()).add(name)
 
     shared_words = {w: sorted(owners) for w, owners in word_owners.items() if len(owners) > 1}
-    assert shared_words == {}, f"Shared words across vosk_aliases: {shared_words}"
+    assert shared_words == {}, f"Shared distinctive words across destinations: {shared_words}"
 
     collisions = []
     for i in range(len(rows)):
-        n1, k1, p1, w1 = rows[i]
+        n1, _k1, p1, w1, c1 = rows[i]
         for j in range(i + 1, len(rows)):
-            n2, k2, p2, w2 = rows[j]
-            if n1 == n2 or (k1 != "vosk_aliases" and k2 != "vosk_aliases"):
+            n2, _k2, p2, w2, c2 = rows[j]
+            if n1 == n2 or (not c1 and not c2):
                 continue
             if _one_word_apart(w1, w2):
-                collisions.append((n1, p1, n2, p2))
-    assert collisions == [], f"One-word-apart or duplicate vosk_alias collisions: {collisions}"
+                collisions.append((n1, p1, w1, n2, p2, w2))
+    assert collisions == [], f"Distinctive word collisions across destinations: {collisions}"
 
 
 def test_confidence_threshold_and_yes_no_confirmation_flow(tmp_path):
