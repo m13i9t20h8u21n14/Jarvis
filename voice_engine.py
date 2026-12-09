@@ -64,6 +64,8 @@ KNOWN_OWW_MODELS = {
 VOSK_MODEL_NAME = "vosk-model-small-en-us-0.15"
 VOSK_MODEL_URL = f"https://alphacephei.com/vosk/models/{VOSK_MODEL_NAME}.zip"
 DEFAULT_VOSK_GRAMMAR = ["jarvis", "hey jarvis", "[unk]"]
+DEFAULT_YESNO_GRAMMAR = ["yes", "yeah", "yep", "no", "nope", "[unk]"]
+YESNO_CANONICAL = {"yes": "yes", "yeah": "yes", "yep": "yes", "no": "no", "nope": "no"}
 
 ALLOWED_SINGLE_WORD_COMMANDS = {"repeat", "done", "first", "second", "shivakumar", "atavi"}
 IGNORED_SHORT_TRANSCRIPTS = {
@@ -169,10 +171,11 @@ def build_nav_command_grammar(destinations_path="destinations.json"):
     return deduped, initial_prompt
 
 
-def filter_voice_transcript(text):
+def filter_voice_transcript(text, allow_yesno=False):
     """
     Reject single-word noise / wake bleed / Whisper hallucinations ('Shh', 'Jervis', 'Cheers', etc.)
-    while preserving valid short navigation commands ('repeat', 'done', 'first', 'second').
+    while preserving valid short navigation commands ('repeat', 'done', 'first', 'second')
+    and (when allow_yesno=True) yes/no confirmation replies.
     """
     cleaned = " ".join(str(text or "").strip().split())
     if not cleaned:
@@ -180,6 +183,8 @@ def filter_voice_transcript(text):
     norm = _clean_grammar_phrase(cleaned)
     if not norm:
         return ""
+    if allow_yesno and norm in YESNO_CANONICAL:
+        return YESNO_CANONICAL[norm]
     if norm in IGNORED_SHORT_TRANSCRIPTS:
         return ""
     words = norm.split()
@@ -591,7 +596,10 @@ class VoiceEngine:
         self.vosk_model = None
         self.vosk_rec = None
         self.vosk_cmd_rec = None
+        self.vosk_yesno_rec = None
         self.active_vosk_command_grammar = None
+        self.confirmation_active = False
+        self.last_transcript_info = {"text": "", "confidence": None, "source": "", "words": []}
         self._last_vosk_partial = ""
         self._last_wake_trigger_mono = -1e9
         self._last_wake_text = ""
@@ -657,6 +665,19 @@ class VoiceEngine:
             float(self.samplerate),
             json.dumps(usable),
         )
+        try:
+            self.vosk_cmd_rec.SetWords(True)
+        except Exception:
+            pass
+        self.vosk_yesno_rec = vosk.KaldiRecognizer(
+            self.vosk_model,
+            float(self.samplerate),
+            json.dumps(DEFAULT_YESNO_GRAMMAR),
+        )
+        try:
+            self.vosk_yesno_rec.SetWords(True)
+        except Exception:
+            pass
         self.active_vosk_command_grammar = usable
         print(f"[Voice] Vosk command grammar ready: {len(usable) - 1} in-vocab phrases (+ Whisper fallback).")
 
@@ -845,6 +866,19 @@ class VoiceEngine:
         with self._lock:
             self._followup_pending_after_tts = dur
 
+    def set_confirmation_active(self, active):
+        """Enable/disable dedicated Vosk yes/no confirmation grammar mode."""
+        self.confirmation_active = bool(active)
+
+    def open_confirmation_window(self, duration_s=6.0):
+        """
+        Activate wake-free yes/no confirmation capture once Jarvis finishes speaking
+        ("Did you mean <place>? Say yes or no."), even when nav_only=True.
+        """
+        self.confirmation_active = True
+        with self._lock:
+            self._followup_pending_after_tts = float(duration_s)
+
     def _is_tts_busy(self):
         if self.is_tts_busy_fn is None:
             return False
@@ -853,34 +887,62 @@ class VoiceEngine:
         except Exception:
             return False
 
-    def _transcribe_with_vosk_grammar(self, audio_data):
-        """Recognize fixed-grammar command via Vosk; return empty string if unknown/OOV."""
-        if self.vosk_cmd_rec is None or audio_data is None or len(audio_data) == 0:
-            return ""
+    @staticmethod
+    def _extract_vosk_result(res_json):
+        """Parse Vosk FinalResult dict -> (text, avg_word_conf, word_items)."""
+        raw_text = str(res_json.get("text") or "").strip()
+        word_items = [w for w in (res_json.get("result") or []) if isinstance(w, dict)]
+        confs = [float(w["conf"]) for w in word_items if "conf" in w]
+        avg_conf = (sum(confs) / len(confs)) if confs else None
+        return raw_text, avg_conf, word_items
+
+    def _transcribe_with_vosk_grammar(self, audio_data, yesno_only=False):
+        """
+        Recognize command (or yes/no confirmation) via Vosk with SetWords(True).
+        Returns (filtered_text, avg_word_confidence_or_None, word_items).
+        """
+        rec = self.vosk_yesno_rec if (yesno_only or self.confirmation_active) else self.vosk_cmd_rec
+        if rec is None or audio_data is None or len(audio_data) == 0:
+            return "", None, []
         try:
-            self.vosk_cmd_rec.Reset()
+            rec.Reset()
             pcm16 = self._to_pcm16(audio_data)
-            self.vosk_cmd_rec.AcceptWaveform(pcm16.tobytes())
-            res = json.loads(self.vosk_cmd_rec.FinalResult() or "{}")
-            raw_text = str(res.get("text") or "").strip()
+            rec.AcceptWaveform(pcm16.tobytes())
+            res = json.loads(rec.FinalResult() or "{}")
+            raw_text, avg_conf, word_items = self._extract_vosk_result(res)
             if not raw_text or "[unk]" in raw_text.split():
-                return ""
-            filtered = filter_voice_transcript(raw_text)
+                return "", avg_conf, word_items
+            allow_yn = bool(yesno_only or self.confirmation_active)
+            filtered = filter_voice_transcript(raw_text, allow_yesno=allow_yn)
             if filtered:
-                print(f"[Vosk Command]: {filtered!r}")
-            return filtered
+                conf_disp = f"{avg_conf:.2f}" if avg_conf is not None else "n/a"
+                label = "Vosk Yes/No" if allow_yn else "Vosk Command"
+                print(f"[{label}]: {filtered!r} (conf={conf_disp})")
+            return filtered, avg_conf, word_items
         except Exception as exc:
             print(f"[Voice] Vosk command recognition failed ({exc}); falling back to Whisper.")
-            return ""
+            return "", None, []
 
-    def _transcribe_audio(self, audio_data):
+    def transcribe_command_with_confidence(self, audio_data, yesno_only=False):
+        """Transcribe audio via Vosk (SetWords confidence) or Whisper fallback, storing last_transcript_info."""
+        self.last_transcript_info = {"text": "", "confidence": None, "source": "", "words": []}
         if audio_data is None or len(audio_data) == 0:
-            return ""
-        vosk_text = self._transcribe_with_vosk_grammar(audio_data)
+            return self.last_transcript_info
+
+        allow_yn = bool(yesno_only or self.confirmation_active)
+        vosk_text, avg_conf, word_items = self._transcribe_with_vosk_grammar(audio_data, yesno_only=allow_yn)
         if vosk_text:
-            return vosk_text
+            self.last_transcript_info = {
+                "text": vosk_text,
+                "confidence": avg_conf,
+                "source": "vosk_yesno" if allow_yn else "vosk",
+                "words": word_items,
+            }
+            return self.last_transcript_info
+
         if self.model is None:
-            return ""
+            return self.last_transcript_info
+
         kwargs = {"language": "en"}
         if self.whisper_initial_prompt:
             kwargs["initial_prompt"] = self.whisper_initial_prompt
@@ -888,8 +950,22 @@ class VoiceEngine:
             segments, _ = self.model.transcribe(audio_data, **kwargs)
         except TypeError:
             segments, _ = self.model.transcribe(audio_data, language="en")
-        raw = " ".join(segment.text for segment in segments).strip()
-        return filter_voice_transcript(raw)
+        seg_list = list(segments)
+        raw = " ".join(segment.text for segment in seg_list).strip()
+        logprobs = [float(getattr(s, "avg_logprob")) for s in seg_list if getattr(s, "avg_logprob", None) is not None]
+        w_conf = min(1.0, math.exp(sum(logprobs) / len(logprobs))) if logprobs else None
+        filtered = filter_voice_transcript(raw, allow_yesno=allow_yn)
+        self.last_transcript_info = {
+            "text": filtered,
+            "confidence": w_conf,
+            "source": "whisper",
+            "words": [],
+        }
+        return self.last_transcript_info
+
+    def _transcribe_audio(self, audio_data):
+        info = self.transcribe_command_with_confidence(audio_data)
+        return info["text"]
 
     def _drain_raw_queue(self, max_blocks=None):
         drained = 0
@@ -1212,12 +1288,15 @@ class VoiceEngine:
                                 )
                                 if followup_audio is not None:
                                     text = self._transcribe_audio(followup_audio)
-                                    print(f"[Whisper Follow-up]: {text!r}")
+                                    print(f"[Voice Follow-up]: {text!r}")
                                     if text:
                                         if self.clear_tts_fn is not None:
                                             self.clear_tts_fn()
                                         callback(text)
+                                    else:
+                                        self.confirmation_active = False
                                 else:
+                                    self.confirmation_active = False
                                     print("[Voice] Follow-up window ended; returning to wake-word mode.")
                                 self._reset_wake_detector()
                                 self._drain_raw_queue()

@@ -20,6 +20,16 @@ from route_optimizer import (
     MAX_FIX_AGE_SEC,
     RouteOptimizer,
 )
+from turn_by_turn_core import (
+    DEFAULT_UNMATCHED_LOG_PATH,
+    NO_CONFIRM_WORDS,
+    VOICE_CONFIDENCE_THRESHOLD,
+    YES_CONFIRM_WORDS,
+    double_metaphone,
+    log_unmatched_command,
+    match_destination_detailed,
+    phonetic_match_score,
+)
 
 
 NAV_LOG_HEADERS = ["timestamp", "lat", "lon", "accuracy", "speed", "event_type", "spoken_text", "session_id"]
@@ -134,50 +144,16 @@ def load_destinations(json_path="destinations.json", route_optimizer: RouteOptim
 
 def match_destination(query, destinations, threshold=80.0, ambiguity_margin=8.0):
     """
-    Fuzzy match a spoken query against destinations + aliases using rapidfuzz.
-    Returns:
-      ("match", dest_dict)
-      ("ambiguous", (dest_a, dest_b))
-      ("none", None)
+    Fuzzy + Double Metaphone destination matcher.
+    Returns ('match', dest_dict), ('ambiguous', (dest_a, dest_b)), or ('none', None).
     """
-    q = " ".join(str(query).lower().strip().split())
-    if not q or not destinations:
-        return "none", None
-
-    scored = []
-    for dest in destinations:
-        terms = [dest["spoken_name"].lower()] + list(dest.get("aliases", [])) + list(dest.get("vosk_aliases", []))
-        best_score = 0.0
-        for term in terms:
-            if not term:
-                continue
-            if q == term:
-                best_score = 100.0
-                break
-            s = max(
-                fuzz.QRatio(q, term),
-                fuzz.token_sort_ratio(q, term),
-            )
-            if s > best_score:
-                best_score = s
-        if best_score >= threshold:
-            scored.append((best_score, dest))
-
-    if not scored:
-        return "none", None
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    if q in ("gadduge", "gaddige", "gaddugay", "good egg", "gaddy gay"):
-        gadduges = [d for _s, d in scored if "gadduge" in d["spoken_name"].lower()]
-        if len(gadduges) >= 2:
-            return "ambiguous", (gadduges[0], gadduges[1])
-
-    if len(scored) >= 2:
-        top_score, second_score = scored[0][0], scored[1][0]
-        if (top_score < 99.5 or second_score >= 99.5) and (top_score - second_score) <= ambiguity_margin:
-            return "ambiguous", (scored[0][1], scored[1][1])
-
-    return "match", scored[0][1]
+    status, match, _meta = match_destination_detailed(
+        query,
+        destinations,
+        threshold=threshold,
+        ambiguity_margin=ambiguity_margin,
+    )
+    return status, match
 
 
 class NavLogger:
@@ -311,6 +287,7 @@ class TurnByTurnNavigator:
         arrival_radius_m=None,
         turn_now_distance_m=None,
         water_caution_radius_m=None,
+        unmatched_log_path=DEFAULT_UNMATCHED_LOG_PATH,
     ):
         self.ro = route_optimizer
         self.step_length = float(step_length) if step_length else DEFAULT_STEP_LENGTH_M
@@ -333,6 +310,7 @@ class TurnByTurnNavigator:
         self.now_turn_max_steps = self.turn_now_distance_m / self.step_length
         self.destinations = load_destinations(destinations_path, route_optimizer=self.ro)
         self.logger = NavLogger(log_path=log_path)
+        self.unmatched_log_path = unmatched_log_path or DEFAULT_UNMATCHED_LOG_PATH
 
         self.active = False
         self.current_dest = None
@@ -357,6 +335,7 @@ class TurnByTurnNavigator:
         self.anchor_time = None
         self.stationary_repeated = False
         self.pending_disambiguation = None
+        self.pending_confirmation = None
 
     @staticmethod
     def _extract_fix(loc):
@@ -475,8 +454,32 @@ class TurnByTurnNavigator:
         self.route_line_proj = None
         self.turn_events = []
         self.pending_repeat_after_hazard = False
+        self.pending_disambiguation = None
+        self.pending_confirmation = None
 
-    def handle_command(self, text, loc=None, now=None):
+    def _begin_route_or_confirm(self, match, loc, now, heard_text, voice_confidence, is_exact):
+        """
+        Enforce confirmation rules before starting a route:
+          - Kalyani (is_water=True) ALWAYS asks for yes/no confirmation regardless of confidence.
+          - Exact match AND voice confidence >= 0.8 (or non-voice text None) starts immediately.
+          - Otherwise ask "Did you mean <place>? Say yes or no."
+        """
+        is_water = bool(match.get("is_water"))
+        conf_ok = (voice_confidence is None) or (float(voice_confidence) >= VOICE_CONFIDENCE_THRESHOLD)
+        if is_water or (not is_exact) or (not conf_ok):
+            self.pending_confirmation = {
+                "dest": match,
+                "heard_text": heard_text,
+                "best_guess": match["spoken_name"],
+                "confidence": voice_confidence,
+            }
+            msg = f"Did you mean {match['spoken_name']}? Say yes or no."
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
+        _ok, msgs = self.start_route(match, loc, now=now)
+        return True, msgs
+
+    def handle_command(self, text, loc=None, now=None, voice_confidence=None):
         """
         Parse local navigation voice/text command before Gemini.
         Returns (handled: bool, spoken_messages: list[str]).
@@ -485,13 +488,58 @@ class TurnByTurnNavigator:
         if not q:
             return False, []
 
+        # -1. Pending Yes/No confirmation ("Did you mean <place>? Say yes or no.")
+        if self.pending_confirmation is not None:
+            conf_ctx = self.pending_confirmation
+            dest = conf_ctx["dest"]
+            clean_ans = q.strip(".?! ")
+            if clean_ans in YES_CONFIRM_WORDS or re.search(r"\b(yes|yeah|yep|confirm|correct)\b", clean_ans):
+                self.pending_confirmation = None
+                self.logger.log("command", text, loc=loc)
+                log_unmatched_command(
+                    conf_ctx["heard_text"],
+                    best_guess=conf_ctx["best_guess"],
+                    confidence=conf_ctx["confidence"],
+                    yes_no="yes",
+                    log_path=self.unmatched_log_path,
+                )
+                _ok, msgs = self.start_route(dest, loc, now=now)
+                return True, msgs
+            if clean_ans in NO_CONFIRM_WORDS or re.search(r"\b(no|nope|cancel|wrong)\b", clean_ans):
+                self.pending_confirmation = None
+                self.logger.log("command", text, loc=loc)
+                log_unmatched_command(
+                    conf_ctx["heard_text"],
+                    best_guess=conf_ctx["best_guess"],
+                    confidence=conf_ctx["confidence"],
+                    yes_no="no",
+                    log_path=self.unmatched_log_path,
+                )
+                msg = "Say the place name again."
+                self.logger.log("instruction", msg, loc=loc)
+                return True, [msg]
+            if re.search(r"\b(take\s+me\s+to|go\s+to|navigate\s+to|guide\s+me\s+to|stop\s+navigation|list\s+places|where\s+am\s+i|how\s+far)\b", q):
+                self.pending_confirmation = None
+            else:
+                log_unmatched_command(
+                    conf_ctx["heard_text"],
+                    best_guess=conf_ctx["best_guess"],
+                    confidence=conf_ctx["confidence"],
+                    yes_no=clean_ans,
+                    log_path=self.unmatched_log_path,
+                )
+                msg = f"Did you mean {dest['spoken_name']}? Say yes or no."
+                return True, [msg]
+
         # 0. Disambiguation reply ("Did you mean A or B?")
         if self.pending_disambiguation is not None:
             cand_a, cand_b = self.pending_disambiguation
             self.pending_disambiguation = None
-            status, match = match_destination(q, [cand_a, cand_b], threshold=70.0, ambiguity_margin=5.0)
+            status, match, _meta = match_destination_detailed(q, [cand_a, cand_b], threshold=70.0, ambiguity_margin=5.0)
             if status == "match" and match is not None:
                 self.logger.log("command", text, loc=loc)
+                if match.get("is_water") or (voice_confidence is not None and float(voice_confidence) < VOICE_CONFIDENCE_THRESHOLD):
+                    return self._begin_route_or_confirm(match, loc, now, text, voice_confidence, True)
                 _ok, msgs = self.start_route(match, loc, now=now)
                 return True, msgs
             if "first" in q:
@@ -573,8 +621,20 @@ class TurnByTurnNavigator:
         if nav_match:
             self.logger.log("command", text, loc=loc)
             query_place = nav_match.group(3).strip(".?! ")
-            status, match = match_destination(query_place, self.destinations)
+            status, match, meta = match_destination_detailed(
+                query_place,
+                self.destinations,
+                threshold=80.0,
+                ambiguity_margin=8.0,
+            )
             if status == "none":
+                log_unmatched_command(
+                    text,
+                    best_guess=meta.get("best_guess", ""),
+                    confidence=voice_confidence,
+                    yes_no="",
+                    log_path=self.unmatched_log_path,
+                )
                 msg = "I don't know that place."
                 self.logger.log("instruction", msg, loc=loc)
                 return True, [msg]
@@ -585,8 +645,7 @@ class TurnByTurnNavigator:
                 self.logger.log("instruction", msg, loc=loc)
                 return True, [msg]
 
-            _ok, msgs = self.start_route(match, loc, now=now)
-            return True, msgs
+            return self._begin_route_or_confirm(match, loc, now, text, voice_confidence, meta.get("exact", False))
 
         return False, []
 

@@ -25,17 +25,11 @@
         "bhojana shala"
       ],
       "vosk_aliases": [
+        "bo jonah shala",
+        "bow jonah shala",
         "bo john shala",
-        "bo ja na shala",
-        "bo john a shala",
-        "bow john a shala",
-        "go na shala",
-        "go to na shala",
-        "pra sad a",
         "pra sad",
-        "press odd",
-        "food hall",
-        "dining room"
+        "press odd"
       ]
     },
     {
@@ -56,8 +50,6 @@
         "samadhi"
       ],
       "vosk_aliases": [
-        "good egg",
-        "gaddy gay",
         "shiva kumar",
         "she va kumar",
         "shave kumar",
@@ -65,15 +57,10 @@
         "shiva kumar swami gee",
         "shiva kumar good egg",
         "she va kumar good egg",
-        "shiva kumar gaddy gay",
-        "shiva kumar god do gay",
-        "shave kumar swami ji god do gay",
-        "shave kumar god do gay",
-        "main good egg",
-        "main gaddy gay",
-        "some a dee",
-        "somebody",
-        "main shrine"
+        "shiva kumar god do get",
+        "shave kumar swami ji god do get",
+        "shave kumar god do get",
+        "main good egg"
       ]
     },
     {
@@ -104,20 +91,15 @@
         "gaddugay"
       ],
       "vosk_aliases": [
-        "good egg",
-        "gaddy gay",
         "at a vee",
         "ah ta vee",
         "shri at a vee",
         "sri at a vee",
-        "at a vee good egg",
         "at a vee gaddy gay",
-        "at a vee shiva yogi",
-        "at a vee shiva yogi good egg",
-        "at a vee shiva yogi gaddy gay",
-        "or to vee shiva yogi god do gay",
-        "or to be god do gay",
-        "yogi shrine"
+        "at a vee yogi",
+        "at a vee yogi gaddy gay",
+        "or to vee yogi",
+        "or to vee yogi gaddy gay"
       ]
     },
     {
@@ -132,13 +114,9 @@
         "shri siddalingeshwara residential high school"
       ],
       "vosk_aliases": [
-        "sid a ling high school",
-        "sid ling high school",
         "sit darling high school",
-        "sit darling ish war high school",
-        "sid a ling ish war high school",
-        "shri sid high school",
-        "sri sid high school"
+        "sit darling esh high school",
+        "sita ling high school"
       ]
     },
     {
@@ -170,12 +148,10 @@
         "some day a bhavan",
         "sam you day a bhavan",
         "some uh day uh ba van",
-        "somebody up have enough",
+        "some up have enough",
         "the nice what a bhavan",
-        "ooh dan ish war bhavan",
-        "danish war bhavan",
-        "community hall",
-        "assembly hall"
+        "u danish bhavan",
+        "danish bhavan"
       ]
     },
     {
@@ -192,10 +168,9 @@
       "vosk_aliases": [
         "go sala guest house",
         "go sa la guest house",
-        "sid ish war guest house",
-        "ya tree ni vas",
+        "go saw la guest house",
         "yah three new us",
-        "guest lodge"
+        "yat ree ni vas"
       ]
     },
     {
@@ -213,18 +188,14 @@
         "marriage hall"
       ],
       "vosk_aliases": [
-        "wedding hall",
-        "function hall",
-        "call ya na man top a",
-        "kelly ana man top a",
-        "call ya na man da pa",
-        "kelly ana man da pa",
-        "cal yani man top a",
-        "cal yani man da pa",
-        "cal yani monday but",
+        "calais man top a",
+        "calais man da pa",
+        "calais monday but",
+        "cali man top",
+        "cali monday but",
         "man top a",
         "man da pa",
-        "sid ganga hall"
+        "see da ganga"
       ]
     },
     {
@@ -263,8 +234,6 @@
         "call young e",
         "kelly ani",
         "kelly annie",
-        "cal yani",
-        "call yanni",
         "galliani",
         "push car in e",
         "push gardening"

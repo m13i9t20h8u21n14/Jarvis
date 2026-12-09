@@ -303,6 +303,8 @@ def test_water_tank_kalyani_stops_at_road_no_open_ground_leg():
         # Recorded track from Main Gate -> Kalyani ends safely at road edge with water caution
         start_loc = make_fix(mg_lat, mg_lon, t_sec=0, speed=1.35, bearing=86.0)
         handled, msgs = nav.handle_command("take me to kalyani", loc=start_loc, now=0.0)
+        assert handled and msgs == ["Did you mean Kalyani? Say yes or no."] and not nav.active
+        handled, msgs = nav.handle_command("yes", loc=start_loc, now=0.5)
         assert handled and msgs[0].startswith("Kalyani.") and msgs[0].endswith("Starting.")
 
         track = build_recorded_track(nav.route_details["polyline_coords"], ro, step_speed=1.35, noise_m=3.0, seed=11)
@@ -405,6 +407,8 @@ def test_route_length_consistency_last_leg_and_arrival():
             ]:
                 start_loc = make_fix(mg_lat, mg_lon, t_sec=0, speed=1.2, bearing=86.0)
                 handled, _start_msgs = nav.handle_command(cmd, loc=start_loc, now=0.0)
+                if getattr(nav, "pending_confirmation", None) is not None:
+                    handled, _start_msgs = nav.handle_command("yes", loc=start_loc, now=0.5)
                 assert handled and nav.active
 
                 det = nav.route_details
@@ -467,7 +471,10 @@ def test_gadduge_fuzzy_match_specific_vs_ambiguous():
             assert st_spec == "match" and m_spec["spoken_name"] == "Shivakumar Swamiji Gadduge", (NavCls.__name__, st_spec, m_spec)
 
             handled, msgs = nav.handle_command("take me to shivakumar gaddugay", loc=mg_loc, now=0.0)
-            assert handled and msgs[0].startswith("Shivakumar Swamiji Gadduge.") and "Did you mean" not in msgs[0]
+            assert handled and " or shri atavi" not in msgs[0].lower() and "Shivakumar Swamiji Gadduge" in msgs[0]
+            if nav.pending_confirmation is not None:
+                handled_y, msgs_y = nav.handle_command("yes", loc=mg_loc, now=0.5)
+                assert handled_y and msgs_y[0].startswith("Shivakumar Swamiji Gadduge.")
             nav.stop()
 
             st_amb, pair = matcher("gadduge", nav.destinations)

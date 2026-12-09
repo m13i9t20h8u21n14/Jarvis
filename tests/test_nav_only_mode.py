@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import sys
@@ -115,6 +116,7 @@ def test_every_destination_and_nav_commands_routed(tmp_path):
         step_length=0.75,
         destinations_path=dest_path,
         log_path=str(tmp_path / "nav_log.csv"),
+        unmatched_log_path=str(tmp_path / "unmatched_commands.csv"),
     )
     loc = _make_fix(13.3224522, 77.1466293)  # Main Gate inside campus
 
@@ -131,6 +133,10 @@ def test_every_destination_and_nav_commands_routed(tmp_path):
             )
             assert target == "nav", (prefix, spoken, target, msgs)
             assert msgs and "Say take me to" not in msgs[0], (prefix, spoken, msgs)
+            if nav.pending_confirmation is not None:
+                assert msgs == [f"Did you mean {spoken}? Say yes or no."], (prefix, spoken, msgs)
+                target, msgs = assistant.route_user_command("yes", nav, loc=loc, nav_only=True)
+                assert target == "nav"
             assert spoken.lower() in msgs[0].lower() or "arrived" in msgs[0].lower() or "near" in msgs[0].lower(), (
                 prefix,
                 spoken,
@@ -165,6 +171,7 @@ def test_nav_only_never_routes_to_gemini_and_rejects_unknown(tmp_path):
         step_length=0.75,
         destinations_path=str(PROJECT_ROOT / "destinations.json"),
         log_path=str(tmp_path / "nav_log.csv"),
+        unmatched_log_path=str(tmp_path / "unmatched_commands.csv"),
     )
     loc = _make_fix(13.3224522, 77.1466293)
 
@@ -226,6 +233,7 @@ def test_every_destination_reachable_via_vosk_alone(tmp_path):
         step_length=0.75,
         destinations_path=dest_path,
         log_path=str(tmp_path / "nav_log.csv"),
+        unmatched_log_path=str(tmp_path / "unmatched_commands.csv"),
     )
     loc = _make_fix(13.3224522, 77.1466293)
 
@@ -252,22 +260,184 @@ def test_every_destination_reachable_via_vosk_alone(tmp_path):
         ("20_siddalingeshwara_high_school.wav", "High School"),
     ]
 
+    assert ve.vosk_yesno_rec is not None
+
     for filename, expected_spoken in wav_expectations:
         with wave.open(str(wav_dir / filename), "rb") as wf:
             pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32767.0
-        transcript = ve._transcribe_audio(pcm)
+        tx = ve.transcribe_command_with_confidence(pcm)
+        transcript = tx["text"]
         assert transcript, f"Vosk failed to recognize {filename}"
-        target, msgs = assistant.route_user_command(transcript, nav, loc=loc, nav_only=True)
+        assert tx["confidence"] is not None and 0.0 <= tx["confidence"] <= 1.0
+        target, msgs = assistant.route_user_command(
+            transcript,
+            nav,
+            loc=loc,
+            nav_only=True,
+            voice_confidence=tx["confidence"],
+        )
         assert target == "nav", (filename, transcript, target, msgs)
+        if nav.pending_confirmation is not None:
+            assert msgs == [f"Did you mean {expected_spoken}? Say yes or no."], (filename, transcript, msgs)
+            target, msgs = assistant.route_user_command("yes", nav, loc=loc, nav_only=True)
+            assert target == "nav"
         assert msgs and (
             expected_spoken.lower() in msgs[0].lower()
             or "arrived" in msgs[0].lower()
             or "near" in msgs[0].lower()
         ), (filename, transcript, expected_spoken, msgs)
 
-    # Also verify Gadduge soundalike disambiguation -> Vosk in-vocab follow-up ("shiva kumar" / "at a vee")
-    for bare in ("take me to good egg", "take me to gaddy gay"):
-        t_amb, m_amb = assistant.route_user_command(bare, nav, loc=loc, nav_only=True)
-        assert t_amb == "nav" and m_amb and m_amb[0].startswith("Did you mean "), (bare, m_amb)
-        t_res, m_res = assistant.route_user_command("shiva kumar", nav, loc=loc, nav_only=True)
-        assert t_res == "nav" and m_res and "Shivakumar Swamiji Gadduge" in m_res[0], (bare, m_res)
+
+def test_vosk_aliases_collision_free_and_no_somebody():
+    """Verify 'somebody' is removed and zero vosk_aliases collide (shared words or 1-word-apart)."""
+    with open(PROJECT_ROOT / "destinations.json", "r", encoding="utf-8") as f:
+        destinations = json.load(f)["destinations"]
+
+    stop_words = {"to", "the", "a", "an", "for", "of", "and", "or", "in", "at", "sri", "shri", "main"}
+
+    def _one_word_apart(w1, w2):
+        if w1 == w2:
+            return True
+        if abs(len(w1) - len(w2)) > 1:
+            return False
+        if len(w1) == 1 and len(w2) == 1:
+            return False
+        if len(w1) == len(w2):
+            return sum(a != b for a, b in zip(w1, w2)) == 1
+        shorter, longer = (w1, w2) if len(w1) < len(w2) else (w2, w1)
+        i = j = diffs = 0
+        while i < len(shorter) and j < len(longer):
+            if shorter[i] == longer[j]:
+                i += 1
+                j += 1
+            else:
+                diffs += 1
+                if diffs > 1:
+                    return False
+                j += 1
+        return True
+
+    rows = []
+    word_owners = {}
+    for entry in destinations:
+        name = entry["spoken_name"]
+        if name == "Shivakumar Swamiji Gadduge":
+            assert "somebody" not in entry.get("vosk_aliases", [])
+        for kind in ("aliases", "vosk_aliases"):
+            for ph in entry.get(kind, []):
+                words = ph.lower().strip().split()
+                rows.append((name, kind, ph.lower().strip(), words))
+                if kind == "vosk_aliases":
+                    for w in set(words):
+                        if w not in stop_words:
+                            word_owners.setdefault(w, set()).add(name)
+
+    shared_words = {w: sorted(owners) for w, owners in word_owners.items() if len(owners) > 1}
+    assert shared_words == {}, f"Shared words across vosk_aliases: {shared_words}"
+
+    collisions = []
+    for i in range(len(rows)):
+        n1, k1, p1, w1 = rows[i]
+        for j in range(i + 1, len(rows)):
+            n2, k2, p2, w2 = rows[j]
+            if n1 == n2 or (k1 != "vosk_aliases" and k2 != "vosk_aliases"):
+                continue
+            if _one_word_apart(w1, w2):
+                collisions.append((n1, p1, n2, p2))
+    assert collisions == [], f"One-word-apart or duplicate vosk_alias collisions: {collisions}"
+
+
+def test_confidence_threshold_and_yes_no_confirmation_flow(tmp_path):
+    """Exact match + conf >= 0.8 starts immediately; conf < 0.8 asks yes/no; no resets to ask again."""
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    unmatched_csv = str(tmp_path / "unmatched_commands.csv")
+    nav = TurnByTurnNavigator(
+        ro,
+        destinations_path=str(PROJECT_ROOT / "destinations.json"),
+        log_path=str(tmp_path / "nav_log.csv"),
+        unmatched_log_path=unmatched_csv,
+    )
+    loc = _make_fix(13.3224522, 77.1466293)
+
+    # Low confidence (< 0.8) even on exact alias -> asks confirmation
+    t1, m1 = assistant.route_user_command("take me to dining hall", nav, loc=loc, nav_only=True, voice_confidence=0.62)
+    assert t1 == "nav" and m1 == ["Did you mean Dining Hall? Say yes or no."]
+    assert not nav.active and nav.pending_confirmation is not None
+
+    # Saying "no" cancels and prompts to repeat place name
+    t_no, m_no = assistant.route_user_command("no", nav, loc=loc, nav_only=True, voice_confidence=0.95)
+    assert t_no == "nav" and m_no == ["Say the place name again."]
+    assert not nav.active and nav.pending_confirmation is None
+
+    # Repeat low confidence -> "yes" starts route cleanly
+    assistant.route_user_command("take me to dining hall", nav, loc=loc, nav_only=True, voice_confidence=0.70)
+    t_yes, m_yes = assistant.route_user_command("yes", nav, loc=loc, nav_only=True, voice_confidence=0.95)
+    assert t_yes == "nav" and m_yes[0].startswith("Dining Hall.") and nav.active
+    nav.stop()
+
+    # Exact match with high confidence (>= 0.8) starts immediately without confirmation
+    t_hi, m_hi = assistant.route_user_command("take me to dining hall", nav, loc=loc, nav_only=True, voice_confidence=0.88)
+    assert t_hi == "nav" and m_hi[0].startswith("Dining Hall.") and nav.active and nav.pending_confirmation is None
+
+
+def test_kalyani_always_confirms_regardless_of_confidence(tmp_path):
+    """Kalyani (water tank) must ALWAYS ask 'Did you mean Kalyani? Say yes or no.' at any confidence."""
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    nav = TurnByTurnNavigator(
+        ro,
+        destinations_path=str(PROJECT_ROOT / "destinations.json"),
+        log_path=str(tmp_path / "nav_log.csv"),
+        unmatched_log_path=str(tmp_path / "unmatched_commands.csv"),
+    )
+    loc = _make_fix(13.3224522, 77.1466293)
+
+    for conf in (1.0, 0.85, 0.50, None):
+        nav.pending_confirmation = None
+        nav.stop()
+        t, msgs = assistant.route_user_command("take me to kalyani", nav, loc=loc, nav_only=True, voice_confidence=conf)
+        assert t == "nav" and msgs == ["Did you mean Kalyani? Say yes or no."], (conf, msgs)
+        assert not nav.active and nav.pending_confirmation is not None
+
+    # Confirming yes starts Kalyani navigation
+    t_ok, m_ok = assistant.route_user_command("yes", nav, loc=loc, nav_only=True)
+    assert t_ok == "nav" and m_ok[0].startswith("Kalyani.") and nav.active
+
+
+def test_double_metaphone_rice_milk_and_unmatched_csv_log(tmp_path):
+    """Fuzzy/Double Metaphone ('rice milk' / 'ryce meel') asks 'Did you mean Rice Mill?' and logs unmatched/rejected commands."""
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    unmatched_csv = tmp_path / "unmatched_commands.csv"
+    nav = TurnByTurnNavigator(
+        ro,
+        destinations_path=str(PROJECT_ROOT / "destinations.json"),
+        log_path=str(tmp_path / "nav_log.csv"),
+        unmatched_log_path=str(unmatched_csv),
+    )
+    loc = _make_fix(13.3224522, 77.1466293)
+
+    # 1. "rice milk" -> fuzzy match to Rice Mill -> asks confirmation
+    t1, m1 = assistant.route_user_command("take me to rice milk", nav, loc=loc, nav_only=True, voice_confidence=0.90)
+    assert t1 == "nav" and m1 == ["Did you mean Rice Mill? Say yes or no."]
+    assistant.route_user_command("yes", nav, loc=loc, nav_only=True)
+    assert nav.active and nav.current_dest["spoken_name"] == "Rice Mill"
+    nav.stop()
+
+    # 2. Pure Double Metaphone phonetic match after fuzzy miss ("ryce meel" -> QRatio < 80, Metaphone RSML == RSML)
+    t2, m2 = assistant.route_user_command("take me to ryce meel", nav, loc=loc, nav_only=True, voice_confidence=0.82)
+    assert t2 == "nav" and m2 == ["Did you mean Rice Mill? Say yes or no."], m2
+    t2_no, m2_no = assistant.route_user_command("no", nav, loc=loc, nav_only=True)
+    assert t2_no == "nav" and m2_no == ["Say the place name again."]
+
+    # 3. Unknown place & rejected non-command logged to unmatched_commands.csv
+    assistant.route_user_command("take me to completely unknown planet", nav, loc=loc, nav_only=True, voice_confidence=0.55)
+    assistant.route_user_command("what time is the train", nav, loc=loc, nav_only=True, voice_confidence=0.72)
+
+    assert unmatched_csv.exists()
+    with open(unmatched_csv, "r", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["time", "heard text", "best guess", "confidence", "yes/no answer"]
+    data_rows = rows[1:]
+    assert any("rice milk" in r[1] and r[2] == "Rice Mill" and r[4] == "yes" for r in data_rows), data_rows
+    assert any("ryce meel" in r[1] and r[2] == "Rice Mill" and r[4] == "no" for r in data_rows), data_rows
+    assert any("completely unknown planet" in r[1] for r in data_rows), data_rows
+    assert any("what time is the train" in r[1] for r in data_rows), data_rows

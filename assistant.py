@@ -36,6 +36,7 @@ from risk_scoring import RiskScoringEngine
 from hazard_database import HazardDatabase
 from route_optimizer import RouteOptimizer, compute_calibrated_step_length
 from turn_by_turn import TurnByTurnNavigator, format_road_name
+from turn_by_turn_core import DEFAULT_UNMATCHED_LOG_PATH, log_unmatched_command
 from floor_tracker import FloorTracker
 from ultralytics import YOLO
 from gtts import gTTS
@@ -281,7 +282,7 @@ class ObstacleStabilizer:
         return True, dict(self.current)
 
 
-def route_user_command(question, navigator, loc=None, calibration_active=False, nav_only=False):
+def route_user_command(question, navigator, loc=None, calibration_active=False, nav_only=False, voice_confidence=None):
     """
     Route a user query explicitly to calibration, turn-by-turn navigation, or Gemini.
     Only explicit navigation patterns trigger TurnByTurnNavigator; in nav_only mode,
@@ -304,13 +305,23 @@ def route_user_command(question, navigator, loc=None, calibration_active=False, 
     if calibration_active and re.search(r"\bdone\b", q_lower):
         return "calibrate_done", None
 
-    handled_nav, nav_msgs = navigator.handle_command(question, loc=loc)
+    try:
+        handled_nav, nav_msgs = navigator.handle_command(question, loc=loc, voice_confidence=voice_confidence)
+    except TypeError:
+        handled_nav, nav_msgs = navigator.handle_command(question, loc=loc)
     if handled_nav:
         if nav_only and nav_msgs == ["I don't know that place."]:
             return "nav", ["I don't know that place.", "Say list places to hear them."]
         return "nav", nav_msgs
 
     if nav_only:
+        log_unmatched_command(
+            question,
+            best_guess="",
+            confidence=voice_confidence,
+            yes_no="",
+            log_path=getattr(navigator, "unmatched_log_path", DEFAULT_UNMATCHED_LOG_PATH),
+        )
         return "nav", ["Say take me to, then a place name.", "Or say list places."]
 
     return "gemini", None
@@ -489,6 +500,7 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
     for building, is_water in spoken_dests:
         phrases.add(f"{building}.")
         phrases.add(f"to {building}.")
+        phrases.add(f"Did you mean {building}? Say yes or no.")
         if is_water:
             phrases.add(f"You are near {building}.")
             phrases.add(f"You are near {building}. Caution: water tank ahead. Stop here.")
@@ -496,6 +508,7 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
             phrases.add(f"You have arrived at {building}.")
             phrases.add(f"{building} entrance.")
             phrases.add(f"{building} entrance is right in front of you.")
+    phrases.add("Say the place name again.")
 
     gadduges = [b for b, _w in spoken_dests if "gadduge" in b.lower()]
     if len(gadduges) >= 2:
@@ -1163,9 +1176,10 @@ def listen_loop(voice_engine=None):
         command = str(text or "").strip()
         if not command:
             return
+        tx_info = getattr(voice_engine, "last_transcript_info", None) or {}
         print(f"You asked: {command}")
         drop_non_hazard_tts()
-        question_queue.put((command, True))
+        question_queue.put(({"text": command, "confidence": tx_info.get("confidence")}, True))
 
     # Start continuous openWakeWord background listening
     voice_engine.start_listening_for_wakeword(on_voice_command)
@@ -1435,9 +1449,15 @@ def main():
         if not question_queue.empty():
             raw_item = question_queue.get()
             if isinstance(raw_item, tuple) and len(raw_item) == 2:
-                question, from_voice = raw_item
+                raw_payload, from_voice = raw_item
             else:
-                question, from_voice = str(raw_item), False
+                raw_payload, from_voice = raw_item, False
+            if isinstance(raw_payload, dict):
+                question = str(raw_payload.get("text") or "")
+                voice_confidence = raw_payload.get("confidence")
+            else:
+                question = str(raw_payload)
+                voice_confidence = None
             question_lower = question.lower().strip()
 
             try:
@@ -1503,6 +1523,7 @@ def main():
                     loc=get_current_location(),
                     calibration_active=(calibration_start_fix is not None),
                     nav_only=active_nav_only,
+                    voice_confidence=voice_confidence,
                 )
                 if route_target == "calibrate_start":
                     loc = get_current_location()
@@ -1563,8 +1584,13 @@ def main():
                 last_warning_time = time.time()
                 continue
             finally:
-                if from_voice and not quit_flag and not active_nav_only:
-                    voice_engine.open_followup_window()
+                pending_conf = getattr(navigator, "pending_confirmation", None) is not None
+                voice_engine.set_confirmation_active(pending_conf)
+                if from_voice and not quit_flag:
+                    if pending_conf:
+                        voice_engine.open_confirmation_window()
+                    elif not active_nav_only:
+                        voice_engine.open_followup_window()
             
         # --- Navigation Mode ---
         run_depth_frame = (frame_count % 2 == 0)

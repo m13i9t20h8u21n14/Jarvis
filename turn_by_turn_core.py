@@ -21,6 +21,11 @@ from difflib import SequenceMatcher
 
 
 NAV_LOG_HEADERS = ["timestamp", "lat", "lon", "accuracy", "speed", "event_type", "spoken_text", "session_id"]
+UNMATCHED_LOG_HEADERS = ["time", "heard text", "best guess", "confidence", "yes/no answer"]
+DEFAULT_UNMATCHED_LOG_PATH = os.path.join("logs", "unmatched_commands.csv")
+VOICE_CONFIDENCE_THRESHOLD = 0.8
+YES_CONFIRM_WORDS = {"yes", "yeah", "yep", "sure", "confirm", "correct", "ok", "okay"}
+NO_CONFIRM_WORDS = {"no", "nope", "cancel", "wrong", "never mind", "nevermind"}
 
 MIN_STEP_LENGTH_M = 0.5
 MAX_STEP_LENGTH_M = 1.0
@@ -195,6 +200,256 @@ class PolylineProjector:
         return math.sqrt(best_d2), best_prog
 
 
+def double_metaphone(word):
+    """Pure-Python Double Metaphone returning (primary, secondary) phonetic codes."""
+    s = re.sub(r"[^A-Z]", "", str(word or "").upper())
+    if not s:
+        return "", ""
+
+    length = len(s)
+    padded = s + "   "
+    pri = []
+    sec = []
+    i = 0
+
+    def _at(idx):
+        return padded[idx] if 0 <= idx < len(padded) else " "
+
+    def _is_vowel(ch):
+        return ch in "AEIOUY"
+
+    if padded[:2] in ("GN", "KN", "PN", "WR", "PS"):
+        i = 1
+    elif padded[0] == "X":
+        pri.append("S")
+        sec.append("S")
+        i = 1
+
+    while i < length and (len(pri) < 6 or len(sec) < 6):
+        ch = padded[i]
+        if _is_vowel(ch):
+            if i == 0:
+                pri.append("A")
+                sec.append("A")
+            i += 1
+        elif ch == "B":
+            pri.append("P")
+            sec.append("P")
+            i += 2 if _at(i + 1) == "B" else 1
+        elif ch == "C":
+            if padded[i : i + 2] == "CH":
+                pri.append("X")
+                sec.append("K")
+                i += 2
+            elif _at(i + 1) in ("E", "I", "Y"):
+                pri.append("S")
+                sec.append("S")
+                i += 2 if _at(i + 1) == "C" else 1
+            elif padded[i : i + 2] == "CK":
+                pri.append("K")
+                sec.append("K")
+                i += 2
+            else:
+                pri.append("K")
+                sec.append("K")
+                i += 2 if _at(i + 1) == "C" else 1
+        elif ch == "D":
+            if padded[i : i + 2] == "DG":
+                if _at(i + 2) in ("E", "I", "Y"):
+                    pri.append("J")
+                    sec.append("J")
+                    i += 3
+                else:
+                    pri.append("TK")
+                    sec.append("TK")
+                    i += 2
+            elif padded[i : i + 2] in ("DT", "DD"):
+                pri.append("T")
+                sec.append("T")
+                i += 2
+            else:
+                pri.append("T")
+                sec.append("T")
+                i += 1
+        elif ch == "F":
+            pri.append("F")
+            sec.append("F")
+            i += 2 if _at(i + 1) == "F" else 1
+        elif ch == "G":
+            if _at(i + 1) == "H":
+                if i > 0 and not _is_vowel(_at(i - 1)):
+                    i += 2
+                elif i == 0:
+                    pri.append("J" if _at(i + 2) == "I" else "K")
+                    sec.append("J" if _at(i + 2) == "I" else "K")
+                    i += 2
+                else:
+                    i += 2
+            elif _at(i + 1) in ("E", "I", "Y"):
+                pri.append("K")
+                sec.append("J")
+                i += 2
+            elif _at(i + 1) == "G":
+                pri.append("K")
+                sec.append("K")
+                i += 2
+            else:
+                pri.append("K")
+                sec.append("K")
+                i += 1
+        elif ch == "H":
+            if (i == 0 or _is_vowel(_at(i - 1))) and _is_vowel(_at(i + 1)):
+                pri.append("H")
+                sec.append("H")
+                i += 2
+            else:
+                i += 1
+        elif ch == "J":
+            pri.append("J")
+            sec.append("J")
+            i += 2 if _at(i + 1) == "J" else 1
+        elif ch == "K":
+            pri.append("K")
+            sec.append("K")
+            i += 2 if _at(i + 1) == "K" else 1
+        elif ch == "L":
+            pri.append("L")
+            sec.append("L")
+            i += 2 if _at(i + 1) == "L" else 1
+        elif ch == "M":
+            pri.append("M")
+            sec.append("M")
+            i += 2 if _at(i + 1) == "M" else 1
+        elif ch == "N":
+            pri.append("N")
+            sec.append("N")
+            i += 2 if _at(i + 1) == "N" else 1
+        elif ch == "P":
+            if _at(i + 1) == "H":
+                pri.append("F")
+                sec.append("F")
+                i += 2
+            else:
+                pri.append("P")
+                sec.append("P")
+                i += 2 if _at(i + 1) in ("P", "B") else 1
+        elif ch == "Q":
+            pri.append("K")
+            sec.append("K")
+            i += 2 if _at(i + 1) == "Q" else 1
+        elif ch == "R":
+            pri.append("R")
+            sec.append("R")
+            i += 2 if _at(i + 1) == "R" else 1
+        elif ch == "S":
+            if padded[i : i + 2] == "SH":
+                pri.append("X")
+                sec.append("X")
+                i += 2
+            elif padded[i : i + 3] in ("SIO", "SIA"):
+                pri.append("S")
+                sec.append("X")
+                i += 3
+            elif padded[i : i + 2] == "SC" and _at(i + 2) in ("E", "I", "Y"):
+                pri.append("S")
+                sec.append("S")
+                i += 3
+            else:
+                pri.append("S")
+                sec.append("S")
+                i += 2 if _at(i + 1) == "S" else 1
+        elif ch == "T":
+            if padded[i : i + 4] == "TION" or padded[i : i + 3] in ("TIA", "TCH"):
+                pri.append("X")
+                sec.append("X")
+                i += 3
+            elif padded[i : i + 2] == "TH":
+                pri.append("0")
+                sec.append("T")
+                i += 2
+            else:
+                pri.append("T")
+                sec.append("T")
+                i += 2 if _at(i + 1) in ("T", "D") else 1
+        elif ch == "V":
+            pri.append("F")
+            sec.append("F")
+            i += 2 if _at(i + 1) == "V" else 1
+        elif ch == "W":
+            if _is_vowel(_at(i + 1)):
+                if i == 0:
+                    pri.append("A")
+                    sec.append("F")
+                else:
+                    pri.append("A")
+                    sec.append("A")
+                i += 1
+            else:
+                i += 1
+        elif ch == "X":
+            pri.append("KS")
+            sec.append("KS")
+            i += 2 if _at(i + 1) == "X" else 1
+        elif ch == "Z":
+            pri.append("S")
+            sec.append("S")
+            i += 2 if _at(i + 1) == "Z" else 1
+        else:
+            i += 1
+
+    return "".join(pri)[:6], "".join(sec)[:6]
+
+
+def phrase_double_metaphone(phrase):
+    """Return joined (primary, secondary) Double Metaphone strings for all words in phrase."""
+    tokens = re.sub(r"[^a-z\s]", " ", str(phrase or "").lower()).split()
+    pris, secs = [], []
+    for tok in tokens:
+        p, s = double_metaphone(tok)
+        if p or s:
+            pris.append(p)
+            secs.append(s)
+    return "".join(pris), "".join(secs)
+
+
+def phonetic_match_score(query, candidate):
+    """Compute Double Metaphone similarity (0..100) between query and candidate phrases."""
+    qp, qs = phrase_double_metaphone(query)
+    cp, cs = phrase_double_metaphone(candidate)
+    if not qp or not cp:
+        return 0.0
+    pairs = [(qp, cp), (qp, cs), (qs, cp), (qs, cs)]
+    joined_score = max(_fuzzy_ratio(a, b) for a, b in pairs if a and b)
+
+    q_toks = re.sub(r"[^a-z\s]", " ", str(query or "").lower()).split()
+    c_toks = re.sub(r"[^a-z\s]", " ", str(candidate or "").lower()).split()
+    if len(q_toks) == len(c_toks) and len(q_toks) > 0:
+        tok_scores = []
+        for qt, ct in zip(q_toks, c_toks):
+            qtp, qts = double_metaphone(qt)
+            ctp, cts = double_metaphone(ct)
+            t_best = max(_fuzzy_ratio(a, b) for a, b in ((qtp, ctp), (qtp, cts), (qts, ctp), (qts, cts)) if a and b)
+            tok_scores.append(t_best)
+        joined_score = max(joined_score, sum(tok_scores) / len(tok_scores))
+    return float(joined_score)
+
+
+def log_unmatched_command(heard_text, best_guess="", confidence=None, yes_no="", log_path=DEFAULT_UNMATCHED_LOG_PATH):
+    """Append an unmatched or rejected voice command row to logs/unmatched_commands.csv."""
+    path = log_path or DEFAULT_UNMATCHED_LOG_PATH
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    need_header = (not os.path.exists(path)) or (os.path.getsize(path) == 0)
+    ts_str = datetime.now().isoformat(timespec="milliseconds")
+    conf_str = f"{float(confidence):.3f}" if confidence is not None else ""
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if need_header:
+            writer.writerow(UNMATCHED_LOG_HEADERS)
+        writer.writerow([ts_str, str(heard_text or ""), str(best_guess or ""), conf_str, str(yes_no or "")])
+
+
 def load_destinations(destinations_path="destinations.json", route_optimizer=None):
     """
     Load curated destination aliases and resolve lat/lon/is_water against the loaded campus router.
@@ -255,19 +510,21 @@ def load_destinations(destinations_path="destinations.json", route_optimizer=Non
     return destinations
 
 
-def match_destination(query, destinations, threshold=70.0, ambiguity_margin=5.0):
+def match_destination_detailed(query, destinations, threshold=70.0, ambiguity_margin=5.0, phonetic_threshold=78.0):
     """
-    Fuzzy match a spoken query against destinations + aliases.
-    Returns:
-      - ('match', dest_dict)
-      - ('ambiguous', (dest_a, dest_b))
-      - ('none', None)
+    Fuzzy match a spoken query against destinations + aliases, followed by
+    Double Metaphone phonetic matching when fuzzy matching falls below threshold.
+    Returns (status, match_or_pair_or_None, meta_dict) where:
+      - status: 'match' | 'ambiguous' | 'none'
+      - meta_dict: {'score': float, 'exact': bool, 'method': str, 'best_guess': str}
     """
     q = " ".join(str(query).lower().strip().split())
+    empty_meta = {"score": 0.0, "exact": False, "method": "none", "best_guess": ""}
     if not q or not destinations:
-        return "none", None
+        return "none", None, empty_meta
 
     scored = []
+    exact_hits = set()
     for dest in destinations:
         candidates = (
             [dest["spoken_name"].lower(), dest["osm_name"].lower()]
@@ -280,10 +537,9 @@ def match_destination(query, destinations, threshold=70.0, ambiguity_margin=5.0)
                 continue
             if q == cand:
                 best_score = 100.0
+                exact_hits.add(dest["spoken_name"])
                 break
             score = max(_fuzzy_ratio(q, cand), _fuzzy_token_sort(q, cand))
-            # Only boost multi-word substring matches so shared single-word aliases (e.g. 'gaddugay')
-            # do not create false ambiguity against specific multi-word queries ('shivakumar gaddugay').
             if cand in q and len(cand.split()) >= 2:
                 score = max(score, 88.0)
             best_score = max(best_score, float(score))
@@ -291,23 +547,78 @@ def match_destination(query, destinations, threshold=70.0, ambiguity_margin=5.0)
 
     scored.sort(key=lambda x: x[0], reverse=True)
     top_score, top_dest = scored[0]
-    if top_score < threshold:
-        return "none", None
+    best_guess = top_dest["spoken_name"] if top_score >= 45.0 else ""
 
-    if len(scored) > 1 and top_score < 99.5:
-        second_score, second_dest = scored[1]
-        if second_score >= threshold and (top_score - second_score) <= ambiguity_margin:
-            return "ambiguous", (top_dest, second_dest)
+    if top_score >= threshold:
+        is_exact = (top_dest["spoken_name"] in exact_hits) and (top_score >= 99.5)
+        meta = {
+            "score": float(top_score),
+            "exact": bool(is_exact),
+            "method": "exact" if is_exact else "fuzzy",
+            "best_guess": top_dest["spoken_name"],
+        }
+        if q in ("gadduge", "gaddige", "gaddugay"):
+            gadduges = [d for _s, d in scored if "gadduge" in d["spoken_name"].lower()]
+            if len(gadduges) >= 2:
+                return "ambiguous", (gadduges[0], gadduges[1]), meta
+        if len(scored) > 1 and scored[1][0] >= threshold and (top_score - scored[1][0]) <= ambiguity_margin:
+            second_dest = scored[1][1]
+            second_exact = second_dest["spoken_name"] in exact_hits
+            if (not is_exact) or second_exact:
+                return "ambiguous", (top_dest, second_dest), meta
+        return "match", top_dest, meta
 
-    if q in ("gadduge", "gaddige", "gaddugay", "good egg", "gaddy gay"):
-        gadduges = [d for _s, d in scored if "gadduge" in d["spoken_name"].lower()]
-        if len(gadduges) >= 2:
-            return "ambiguous", (gadduges[0], gadduges[1])
+    # Double Metaphone phonetic matching fallback AFTER fuzzy matching fails
+    phonetic_scored = []
+    for dest in destinations:
+        candidates = (
+            [dest["spoken_name"].lower(), dest["osm_name"].lower()]
+            + list(dest["aliases"])
+            + list(dest.get("vosk_aliases", []))
+        )
+        best_ph = 0.0
+        for cand in candidates:
+            if not cand:
+                continue
+            ps = phonetic_match_score(q, cand)
+            if ps > best_ph:
+                best_ph = ps
+        phonetic_scored.append((best_ph, dest))
 
-    if len(scored) > 1 and scored[1][0] >= threshold and (top_score - scored[1][0]) <= ambiguity_margin and top_score < 100.0:
-        return "ambiguous", (scored[0][1], scored[1][1])
+    phonetic_scored.sort(key=lambda x: x[0], reverse=True)
+    ph_score, ph_dest = phonetic_scored[0]
+    if ph_score >= phonetic_threshold:
+        meta = {
+            "score": float(ph_score),
+            "exact": False,
+            "method": "phonetic",
+            "best_guess": ph_dest["spoken_name"],
+        }
+        if len(phonetic_scored) > 1 and phonetic_scored[1][0] >= phonetic_threshold and (ph_score - phonetic_scored[1][0]) <= ambiguity_margin:
+            return "ambiguous", (ph_dest, phonetic_scored[1][1]), meta
+        return "match", ph_dest, meta
 
-    return "match", scored[0][1]
+    final_guess = ph_dest["spoken_name"] if ph_score >= max(50.0, top_score) else best_guess
+    return "none", None, {
+        "score": float(max(top_score, ph_score)),
+        "exact": False,
+        "method": "none",
+        "best_guess": final_guess,
+    }
+
+
+def match_destination(query, destinations, threshold=70.0, ambiguity_margin=5.0):
+    """
+    Fuzzy + Double Metaphone destination matcher.
+    Returns ('match', dest_dict), ('ambiguous', (dest_a, dest_b)), or ('none', None).
+    """
+    status, match, _meta = match_destination_detailed(
+        query,
+        destinations,
+        threshold=threshold,
+        ambiguity_margin=ambiguity_margin,
+    )
+    return status, match
 
 
 class NavLogger:
@@ -438,6 +749,7 @@ class TurnByTurnNavigator:
         arrival_radius_m=None,
         turn_now_distance_m=None,
         water_caution_radius_m=None,
+        unmatched_log_path=DEFAULT_UNMATCHED_LOG_PATH,
     ):
         self.ro = route_optimizer
         self.step_length = float(step_length) if step_length else DEFAULT_STEP_LENGTH_M
@@ -460,6 +772,7 @@ class TurnByTurnNavigator:
         self.now_turn_max_steps = self.turn_now_distance_m / self.step_length
         self.destinations = load_destinations(destinations_path, route_optimizer=self.ro)
         self.logger = NavLogger(log_path=log_path)
+        self.unmatched_log_path = unmatched_log_path or DEFAULT_UNMATCHED_LOG_PATH
 
         self.active = False
         self.current_dest = None
@@ -484,6 +797,7 @@ class TurnByTurnNavigator:
         self.anchor_time = None
         self.stationary_repeated = False
         self.pending_disambiguation = None
+        self.pending_confirmation = None
 
     @staticmethod
     def _extract_fix(loc):
@@ -605,8 +919,32 @@ class TurnByTurnNavigator:
         self.route_line_proj = None
         self.turn_events = []
         self.pending_repeat_after_hazard = False
+        self.pending_disambiguation = None
+        self.pending_confirmation = None
 
-    def handle_command(self, text, loc=None, now=None):
+    def _begin_route_or_confirm(self, match, loc, now, heard_text, voice_confidence, is_exact):
+        """
+        Enforce confirmation rules before starting a route:
+          - Kalyani (is_water=True) ALWAYS asks for yes/no confirmation regardless of confidence.
+          - Exact match AND voice confidence >= 0.8 (or non-voice text None) starts immediately.
+          - Otherwise ask "Did you mean <place>? Say yes or no."
+        """
+        is_water = bool(match.get("is_water"))
+        conf_ok = (voice_confidence is None) or (float(voice_confidence) >= VOICE_CONFIDENCE_THRESHOLD)
+        if is_water or (not is_exact) or (not conf_ok):
+            self.pending_confirmation = {
+                "dest": match,
+                "heard_text": heard_text,
+                "best_guess": match["spoken_name"],
+                "confidence": voice_confidence,
+            }
+            msg = f"Did you mean {match['spoken_name']}? Say yes or no."
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
+        _ok, msgs = self.start_route(match, loc, now=now)
+        return True, msgs
+
+    def handle_command(self, text, loc=None, now=None, voice_confidence=None):
         """
         Parse local navigation voice/text command before Gemini.
         Returns (handled: bool, spoken_messages: list[str]).
@@ -615,13 +953,58 @@ class TurnByTurnNavigator:
         if not q:
             return False, []
 
+        # -1. Pending Yes/No confirmation ("Did you mean <place>? Say yes or no.")
+        if self.pending_confirmation is not None:
+            conf_ctx = self.pending_confirmation
+            dest = conf_ctx["dest"]
+            clean_ans = q.strip(".?! ")
+            if clean_ans in YES_CONFIRM_WORDS or re.search(r"\b(yes|yeah|yep|confirm|correct)\b", clean_ans):
+                self.pending_confirmation = None
+                self.logger.log("command", text, loc=loc)
+                log_unmatched_command(
+                    conf_ctx["heard_text"],
+                    best_guess=conf_ctx["best_guess"],
+                    confidence=conf_ctx["confidence"],
+                    yes_no="yes",
+                    log_path=self.unmatched_log_path,
+                )
+                _ok, msgs = self.start_route(dest, loc, now=now)
+                return True, msgs
+            if clean_ans in NO_CONFIRM_WORDS or re.search(r"\b(no|nope|cancel|wrong)\b", clean_ans):
+                self.pending_confirmation = None
+                self.logger.log("command", text, loc=loc)
+                log_unmatched_command(
+                    conf_ctx["heard_text"],
+                    best_guess=conf_ctx["best_guess"],
+                    confidence=conf_ctx["confidence"],
+                    yes_no="no",
+                    log_path=self.unmatched_log_path,
+                )
+                msg = "Say the place name again."
+                self.logger.log("instruction", msg, loc=loc)
+                return True, [msg]
+            if re.search(r"\b(take\s+me\s+to|go\s+to|navigate\s+to|guide\s+me\s+to|stop\s+navigation|list\s+places|where\s+am\s+i|how\s+far)\b", q):
+                self.pending_confirmation = None
+            else:
+                log_unmatched_command(
+                    conf_ctx["heard_text"],
+                    best_guess=conf_ctx["best_guess"],
+                    confidence=conf_ctx["confidence"],
+                    yes_no=clean_ans,
+                    log_path=self.unmatched_log_path,
+                )
+                msg = f"Did you mean {dest['spoken_name']}? Say yes or no."
+                return True, [msg]
+
         # 0. Disambiguation reply ("Did you mean A or B?")
         if self.pending_disambiguation is not None:
             cand_a, cand_b = self.pending_disambiguation
             self.pending_disambiguation = None
-            status, match = match_destination(q, [cand_a, cand_b], threshold=70.0, ambiguity_margin=5.0)
+            status, match, _meta = match_destination_detailed(q, [cand_a, cand_b], threshold=70.0, ambiguity_margin=5.0)
             if status == "match" and match is not None:
                 self.logger.log("command", text, loc=loc)
+                if match.get("is_water") or (voice_confidence is not None and float(voice_confidence) < VOICE_CONFIDENCE_THRESHOLD):
+                    return self._begin_route_or_confirm(match, loc, now, text, voice_confidence, True)
                 _ok, msgs = self.start_route(match, loc, now=now)
                 return True, msgs
             if "first" in q:
@@ -702,8 +1085,15 @@ class TurnByTurnNavigator:
         if nav_match:
             self.logger.log("command", text, loc=loc)
             query_place = nav_match.group(3).strip(".?! ")
-            status, match = match_destination(query_place, self.destinations)
+            status, match, meta = match_destination_detailed(query_place, self.destinations)
             if status == "none":
+                log_unmatched_command(
+                    text,
+                    best_guess=meta.get("best_guess", ""),
+                    confidence=voice_confidence,
+                    yes_no="",
+                    log_path=self.unmatched_log_path,
+                )
                 msg = "I don't know that place."
                 self.logger.log("instruction", msg, loc=loc)
                 return True, [msg]
@@ -714,8 +1104,7 @@ class TurnByTurnNavigator:
                 self.logger.log("instruction", msg, loc=loc)
                 return True, [msg]
 
-            _ok, msgs = self.start_route(match, loc, now=now)
-            return True, msgs
+            return self._begin_route_or_confirm(match, loc, now, text, voice_confidence, meta.get("exact", False))
 
         return False, []
 

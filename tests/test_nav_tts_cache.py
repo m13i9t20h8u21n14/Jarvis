@@ -74,6 +74,8 @@ def test_nav_vocabulary_covers_all_destinations_and_step_ranges():
     assert "Say take me to, then a place name." in vocab
     assert "Or say list places." in vocab
     assert "Say list places to hear them." in vocab
+    assert "Say the place name again." in vocab
+    assert "Did you mean Kalyani? Say yes or no." in vocab
 
 
 def test_build_alert_vocabulary_includes_nav_vocabulary():

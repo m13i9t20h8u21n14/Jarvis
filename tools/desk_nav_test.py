@@ -157,8 +157,13 @@ def run_walk_scenario(
             assert route_target == "nav", f"Expected nav routing for {dest_cmd!r}, got {route_target}"
             for msg in route_payload:
                 _emit_spoken("start", msg, ev["sim_t"], dist_left_m)
-                if not nav.active:
+                if not nav.active and getattr(nav, "pending_confirmation", None) is None:
                     checks["start_errors"].append(msg)
+            if getattr(nav, "pending_confirmation", None) is not None:
+                route_target, confirm_payload = assistant.route_user_command("yes", nav, loc=loc)
+                assert route_target == "nav"
+                for msg in confirm_payload:
+                    _emit_spoken("start", msg, ev["sim_t"], dist_left_m)
             if nav.active:
                 started[0] = True
             return True
@@ -340,6 +345,11 @@ def run_all_scenarios():
         matched_count = 0
         for fcmd, exp_prefix in fuzzy_cases:
             rt, payload = assistant.route_user_command(fcmd, nav, loc=loc_mg)
+            if getattr(nav, "pending_confirmation", None) is not None and "Say yes or no." in (payload[0] if payload else ""):
+                all_tts_hits_c, all_tts_misses_c = _check_tts_cache_fragments(payload[0])
+                all_tts_hits.extend(all_tts_hits_c)
+                all_tts_misses.extend(all_tts_misses_c)
+                rt, payload = assistant.route_user_command("yes", nav, loc=loc_mg)
             nav.stop()
             got = payload[0] if payload else ""
             all_tts_hits_i, all_tts_misses_i = _check_tts_cache_fragments(got)
