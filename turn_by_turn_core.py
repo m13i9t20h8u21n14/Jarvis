@@ -222,6 +222,7 @@ def load_destinations(destinations_path="destinations.json", route_optimizer=Non
         aliases = [str(a).lower().strip() for a in entry.get("aliases", []) if str(a).strip()]
         if spoken_name.lower() not in aliases:
             aliases.append(spoken_name.lower())
+        vosk_aliases = [str(a).lower().strip() for a in entry.get("vosk_aliases", []) if str(a).strip()]
 
         info = ro_targets.get(osm_name)
         if info is None and osm_name:
@@ -246,6 +247,7 @@ def load_destinations(destinations_path="destinations.json", route_optimizer=Non
             "type": entry.get("type", "building"),
             "is_water": bool(is_water),
             "aliases": aliases,
+            "vosk_aliases": vosk_aliases,
             "lat": float(lat) if lat is not None else None,
             "lon": float(lon) if lon is not None else None,
             "has_entrance": bool(has_entrance),
@@ -267,7 +269,11 @@ def match_destination(query, destinations, threshold=70.0, ambiguity_margin=5.0)
 
     scored = []
     for dest in destinations:
-        candidates = [dest["spoken_name"].lower(), dest["osm_name"].lower()] + list(dest["aliases"])
+        candidates = (
+            [dest["spoken_name"].lower(), dest["osm_name"].lower()]
+            + list(dest["aliases"])
+            + list(dest.get("vosk_aliases", []))
+        )
         best_score = 0.0
         for cand in candidates:
             if not cand:
@@ -293,7 +299,7 @@ def match_destination(query, destinations, threshold=70.0, ambiguity_margin=5.0)
         if second_score >= threshold and (top_score - second_score) <= ambiguity_margin:
             return "ambiguous", (top_dest, second_dest)
 
-    if q in ("gadduge", "gaddige", "gaddugay"):
+    if q in ("gadduge", "gaddige", "gaddugay", "good egg", "gaddy gay"):
         gadduges = [d for _s, d in scored if "gadduge" in d["spoken_name"].lower()]
         if len(gadduges) >= 2:
             return "ambiguous", (gadduges[0], gadduges[1])

@@ -82,6 +82,7 @@ def load_destinations(json_path="destinations.json", route_optimizer: RouteOptim
         osm_name = item["osm_name"].strip()
         spoken_name = item.get("spoken_name") or normalize_spoken_name(osm_name)
         aliases = [a.strip().lower() for a in item.get("aliases", []) if a.strip()]
+        vosk_aliases = [a.strip().lower() for a in item.get("vosk_aliases", []) if a.strip()]
         osm_info = osm_lookup.get(osm_name.lower(), {})
         lat = item.get("lat", osm_info.get("lat"))
         lon = item.get("lon", osm_info.get("lon"))
@@ -100,6 +101,7 @@ def load_destinations(json_path="destinations.json", route_optimizer: RouteOptim
             "type": item.get("type", "building"),
             "is_water": is_water,
             "aliases": aliases,
+            "vosk_aliases": vosk_aliases,
             "lat": float(lat),
             "lon": float(lon),
             "has_entrance": bool(has_ent),
@@ -144,11 +146,14 @@ def match_destination(query, destinations, threshold=80.0, ambiguity_margin=8.0)
 
     scored = []
     for dest in destinations:
-        terms = [dest["spoken_name"].lower()] + list(dest.get("aliases", []))
+        terms = [dest["spoken_name"].lower()] + list(dest.get("aliases", [])) + list(dest.get("vosk_aliases", []))
         best_score = 0.0
         for term in terms:
             if not term:
                 continue
+            if q == term:
+                best_score = 100.0
+                break
             s = max(
                 fuzz.QRatio(q, term),
                 fuzz.token_sort_ratio(q, term),
@@ -162,13 +167,15 @@ def match_destination(query, destinations, threshold=80.0, ambiguity_margin=8.0)
         return "none", None
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    if q in ("gadduge", "gaddige", "gaddugay"):
+    if q in ("gadduge", "gaddige", "gaddugay", "good egg", "gaddy gay"):
         gadduges = [d for _s, d in scored if "gadduge" in d["spoken_name"].lower()]
         if len(gadduges) >= 2:
             return "ambiguous", (gadduges[0], gadduges[1])
 
-    if len(scored) >= 2 and (scored[0][0] - scored[1][0]) <= ambiguity_margin:
-        return "ambiguous", (scored[0][1], scored[1][1])
+    if len(scored) >= 2:
+        top_score, second_score = scored[0][0], scored[1][0]
+        if (top_score < 99.5 or second_score >= 99.5) and (top_score - second_score) <= ambiguity_margin:
+            return "ambiguous", (scored[0][1], scored[1][1])
 
     return "match", scored[0][1]
 

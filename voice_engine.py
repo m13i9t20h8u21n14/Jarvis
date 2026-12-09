@@ -110,7 +110,11 @@ def build_nav_command_grammar(destinations_path="destinations.json"):
         "first",
         "second",
         "shivakumar",
+        "shiva kumar",
         "atavi",
+        "at a vee",
+        "good egg",
+        "gaddy gay",
     ]
     phrases = list(base_cmds)
     prompt_names = []
@@ -132,7 +136,11 @@ def build_nav_command_grammar(destinations_path="destinations.json"):
                 spoken = str(entry.get("spoken_name") or entry.get("osm_name") or "").strip()
                 if spoken and spoken not in prompt_names:
                     prompt_names.append(spoken)
-                raw_terms = [spoken, entry.get("osm_name", "")] + list(entry.get("aliases", []))
+                raw_terms = (
+                    [spoken, entry.get("osm_name", "")]
+                    + list(entry.get("aliases", []))
+                    + list(entry.get("vosk_aliases", []))
+                )
                 for raw in raw_terms:
                     cleaned = _clean_grammar_phrase(raw)
                     if cleaned and cleaned not in seen_terms:

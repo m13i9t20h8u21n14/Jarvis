@@ -3,7 +3,9 @@ import os
 import sys
 import tempfile
 import time
+import wave
 from pathlib import Path
+import numpy as np
 
 os.environ.setdefault("YOLO_CONFIG_DIR", tempfile.gettempdir())
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +81,7 @@ def test_command_grammar_and_vosk_load():
     assert "take me to main entrance" in grammar
 
     # Verify Vosk command recognizer initializes cleanly on the bundled model
+    # and that every vosk_alias token across destinations.json is 100% in-vocabulary
     model_dir = str(PROJECT_ROOT / "models" / "vosk" / "vosk-model-small-en-us-0.15")
     if os.path.isdir(model_dir):
         ve = VoiceEngine(
@@ -92,6 +95,13 @@ def test_command_grammar_and_vosk_load():
         assert ve.vosk_model is not None
         assert ve.vosk_cmd_rec is not None
         assert len(ve.active_vosk_command_grammar) > 10
+
+        find_word = ve.vosk_model.vosk_model_find_word
+        for entry in destinations:
+            for alias in entry.get("vosk_aliases", []):
+                missing = [tok for tok in alias.lower().split() if find_word(tok) < 0]
+                assert not missing, (entry["spoken_name"], alias, missing)
+                assert f"take me to {alias.lower()}" in ve.active_vosk_command_grammar
 
 
 def test_every_destination_and_nav_commands_routed(tmp_path):
@@ -189,3 +199,75 @@ def test_nav_only_disables_followup_and_filters_short_noise():
     # Valid single-word disambiguations / control words preserved
     for valid in ("repeat", "done", "first", "second", "shivakumar", "atavi", "take me to main gate"):
         assert filter_voice_transcript(valid) != "", valid
+
+
+def test_every_destination_reachable_via_vosk_alone(tmp_path):
+    """Feed offline spoken WAV commands through Vosk alone (ve.model = None) and confirm all 14 destinations route."""
+    model_dir = str(PROJECT_ROOT / "models" / "vosk" / "vosk-model-small-en-us-0.15")
+    wav_dir = PROJECT_ROOT / "tests" / "fixtures" / "vosk_voice"
+    assert os.path.isdir(model_dir), "Missing bundled Vosk model"
+    assert wav_dir.is_dir(), "Missing offline Vosk voice WAV fixtures"
+
+    dest_path = str(PROJECT_ROOT / "destinations.json")
+    grammar, prompt = build_nav_command_grammar(dest_path)
+    ve = VoiceEngine(
+        wake_engine="vosk",
+        vosk_model_dir=model_dir,
+        command_grammar=grammar,
+        whisper_initial_prompt=prompt,
+        nav_only=True,
+    )
+    ve._load_vosk()
+    ve.model = None  # Disable Whisper completely so only Vosk is exercised
+
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    nav = TurnByTurnNavigator(
+        ro,
+        step_length=0.75,
+        destinations_path=dest_path,
+        log_path=str(tmp_path / "nav_log.csv"),
+    )
+    loc = _make_fix(13.3224522, 77.1466293)
+
+    wav_expectations = [
+        ("01_city_central_library.wav", "City Central Library"),
+        ("02_dining_hall.wav", "Dining Hall"),
+        ("03_shivakumar_gadduge.wav", "Shivakumar Swamiji Gadduge"),
+        ("04_blind_school.wav", "Blind School"),
+        ("05_atavi_gadduge.wav", "Shri Atavi Shivayogi Gadduge"),
+        ("06_high_school.wav", "High School"),
+        ("07_post_office.wav", "Post Office"),
+        ("08_samudaya_bhavana.wav", "Samudaya Bhavana"),
+        ("09_guest_house.wav", "Guest House"),
+        ("10_kalyana_mantapa.wav", "Kalyana Mantapa"),
+        ("11_exhibition_center.wav", "Exhibition Center"),
+        ("12_rice_mill.wav", "Rice Mill"),
+        ("13_kalyani.wav", "Kalyani"),
+        ("14_main_gate.wav", "Main Gate"),
+        ("15_kalyani_soundalike_1.wav", "Kalyani"),
+        ("16_kalyani_soundalike_2.wav", "Kalyani"),
+        ("17_gadduge_soundalike_1.wav", "Shivakumar Swamiji Gadduge"),
+        ("18_gadduge_soundalike_2.wav", "Shri Atavi Shivayogi Gadduge"),
+        ("19_kalyana_mantapa_soundalike.wav", "Kalyana Mantapa"),
+        ("20_siddalingeshwara_high_school.wav", "High School"),
+    ]
+
+    for filename, expected_spoken in wav_expectations:
+        with wave.open(str(wav_dir / filename), "rb") as wf:
+            pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32767.0
+        transcript = ve._transcribe_audio(pcm)
+        assert transcript, f"Vosk failed to recognize {filename}"
+        target, msgs = assistant.route_user_command(transcript, nav, loc=loc, nav_only=True)
+        assert target == "nav", (filename, transcript, target, msgs)
+        assert msgs and (
+            expected_spoken.lower() in msgs[0].lower()
+            or "arrived" in msgs[0].lower()
+            or "near" in msgs[0].lower()
+        ), (filename, transcript, expected_spoken, msgs)
+
+    # Also verify Gadduge soundalike disambiguation -> Vosk in-vocab follow-up ("shiva kumar" / "at a vee")
+    for bare in ("take me to good egg", "take me to gaddy gay"):
+        t_amb, m_amb = assistant.route_user_command(bare, nav, loc=loc, nav_only=True)
+        assert t_amb == "nav" and m_amb and m_amb[0].startswith("Did you mean "), (bare, m_amb)
+        t_res, m_res = assistant.route_user_command("shiva kumar", nav, loc=loc, nav_only=True)
+        assert t_res == "nav" and m_res and "Shivakumar Swamiji Gadduge" in m_res[0], (bare, m_res)
