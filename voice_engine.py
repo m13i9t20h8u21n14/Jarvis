@@ -65,6 +65,120 @@ VOSK_MODEL_NAME = "vosk-model-small-en-us-0.15"
 VOSK_MODEL_URL = f"https://alphacephei.com/vosk/models/{VOSK_MODEL_NAME}.zip"
 DEFAULT_VOSK_GRAMMAR = ["jarvis", "hey jarvis", "[unk]"]
 
+ALLOWED_SINGLE_WORD_COMMANDS = {"repeat", "done", "first", "second", "shivakumar", "atavi"}
+IGNORED_SHORT_TRANSCRIPTS = {
+    "shh",
+    "sh",
+    "jervis",
+    "jarvis",
+    "hey jarvis",
+    "cheers",
+    "thanks",
+    "thank you",
+    "thank you for watching",
+    "subscribe",
+    "like and subscribe",
+    "bye",
+    "okay",
+    "ok",
+    "yes",
+    "no",
+    "uh",
+    "um",
+    "hmm",
+}
+
+
+def _clean_grammar_phrase(text):
+    words = re.sub(r"[^a-z0-9\s]", " ", str(text or "").lower()).split()
+    return " ".join(words)
+
+
+def build_nav_command_grammar(destinations_path="destinations.json"):
+    """
+    Build (command_grammar_list, whisper_initial_prompt) from destinations.json for
+    Vosk fixed-grammar command recognition + campus-biased Whisper fallback.
+    """
+    base_cmds = [
+        "where am i",
+        "how far",
+        "repeat",
+        "stop navigation",
+        "list places",
+        "calibrate steps",
+        "done",
+        "first",
+        "second",
+        "shivakumar",
+        "atavi",
+    ]
+    phrases = list(base_cmds)
+    prompt_names = []
+
+    resolved_path = destinations_path
+    if (not resolved_path or not os.path.exists(resolved_path)) and destinations_path:
+        cand = Path(__file__).resolve().parent / destinations_path
+        if cand.exists():
+            resolved_path = str(cand)
+
+    if resolved_path and os.path.exists(resolved_path):
+        try:
+            with open(resolved_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            entries = data.get("destinations", []) if isinstance(data, dict) else data
+            place_terms = []
+            seen_terms = set()
+            for entry in entries:
+                spoken = str(entry.get("spoken_name") or entry.get("osm_name") or "").strip()
+                if spoken and spoken not in prompt_names:
+                    prompt_names.append(spoken)
+                raw_terms = [spoken, entry.get("osm_name", "")] + list(entry.get("aliases", []))
+                for raw in raw_terms:
+                    cleaned = _clean_grammar_phrase(raw)
+                    if cleaned and cleaned not in seen_terms:
+                        seen_terms.add(cleaned)
+                        place_terms.append(cleaned)
+            for place in place_terms:
+                for prefix in ("take me to", "go to", "navigate to"):
+                    phrases.append(f"{prefix} {place}")
+        except Exception as exc:
+            print(f"[Voice] Failed loading command grammar destinations ({exc}); using base commands.")
+
+    deduped = []
+    seen = set()
+    for p in phrases:
+        if p and p not in seen:
+            seen.add(p)
+            deduped.append(p)
+    if "[unk]" not in seen:
+        deduped.append("[unk]")
+
+    prompt_places = ", ".join(prompt_names) if prompt_names else "Main Gate, Dining Hall, Kalyani"
+    initial_prompt = (
+        f"Siddaganga Mutt campus navigation commands: "
+        f"take me to {prompt_places}; where am I, how far, repeat, stop navigation, list places."
+    )
+    return deduped, initial_prompt
+
+
+def filter_voice_transcript(text):
+    """
+    Reject single-word noise / wake bleed / Whisper hallucinations ('Shh', 'Jervis', 'Cheers', etc.)
+    while preserving valid short navigation commands ('repeat', 'done', 'first', 'second').
+    """
+    cleaned = " ".join(str(text or "").strip().split())
+    if not cleaned:
+        return ""
+    norm = _clean_grammar_phrase(cleaned)
+    if not norm:
+        return ""
+    if norm in IGNORED_SHORT_TRANSCRIPTS:
+        return ""
+    words = norm.split()
+    if len(words) < 2 and norm not in ALLOWED_SINGLE_WORD_COMMANDS:
+        return ""
+    return cleaned
+
 
 def _is_valid_vosk_model_dir(model_path):
     p = Path(model_path)
@@ -397,6 +511,9 @@ class VoiceEngine:
         debug_wake=False,
         followup_window_s=8.0,
         command_timeout_s=5.0,
+        command_grammar=None,
+        whisper_initial_prompt=None,
+        nav_only=False,
         on_mic_error=None,
         on_empty_command=None,
         is_tts_busy_fn=None,
@@ -441,6 +558,9 @@ class VoiceEngine:
         self.debug_wake = bool(debug_wake)
         self.followup_window_s = float(followup_window_s)
         self.command_timeout_s = float(command_timeout_s)
+        self.command_grammar = list(command_grammar) if command_grammar else None
+        self.whisper_initial_prompt = str(whisper_initial_prompt).strip() if whisper_initial_prompt else None
+        self.nav_only = bool(nav_only)
         self.on_mic_error = on_mic_error
         self.on_empty_command = on_empty_command
         self.is_tts_busy_fn = is_tts_busy_fn
@@ -462,6 +582,8 @@ class VoiceEngine:
         self.model = None       # faster-whisper command/wake model
         self.vosk_model = None
         self.vosk_rec = None
+        self.vosk_cmd_rec = None
+        self.active_vosk_command_grammar = None
         self._last_vosk_partial = ""
         self._last_wake_trigger_mono = -1e9
         self._last_wake_text = ""
@@ -495,10 +617,40 @@ class VoiceEngine:
         self._last_vosk_partial = ""
         self.display_phrase = self.porcupine_keyword.replace("_", " ").title()
         self.wake_word = self.display_phrase.lower()
+        self._init_vosk_command_recognizer()
         print(
             f"[Voice] Vosk ready: model='{model_path}' sr={self.samplerate}Hz "
             f"grammar={self.vosk_grammar} debounce={self.vosk_debounce_s:.2f}s"
         )
+
+    def _init_vosk_command_recognizer(self):
+        """Initialize fixed-grammar Vosk command recognizer for in-vocab campus phrases."""
+        if not VOSK_AVAILABLE or vosk is None or self.vosk_model is None or not self.command_grammar:
+            self.vosk_cmd_rec = None
+            self.active_vosk_command_grammar = None
+            return
+        find_word = getattr(self.vosk_model, "vosk_model_find_word", None)
+        usable = []
+        for phrase in self.command_grammar:
+            if phrase == "[unk]":
+                usable.append(phrase)
+                continue
+            tokens = phrase.split()
+            if find_word is None or all(find_word(tok) >= 0 for tok in tokens):
+                usable.append(phrase)
+        if "[unk]" not in usable:
+            usable.append("[unk]")
+        if len(usable) <= 1:
+            self.vosk_cmd_rec = None
+            self.active_vosk_command_grammar = None
+            return
+        self.vosk_cmd_rec = vosk.KaldiRecognizer(
+            self.vosk_model,
+            float(self.samplerate),
+            json.dumps(usable),
+        )
+        self.active_vosk_command_grammar = usable
+        print(f"[Voice] Vosk command grammar ready: {len(usable) - 1} in-vocab phrases (+ Whisper fallback).")
 
     def _resolve_picovoice_key(self):
         env_key = str(os.environ.get("PICOVOICE_ACCESS_KEY") or "").strip()
@@ -676,7 +828,11 @@ class VoiceEngine:
             return False
 
     def open_followup_window(self, duration_s=None):
-        """Open an 8 s wake-free follow-up listening window once Jarvis finishes speaking."""
+        """Open wake-free follow-up listening window once Jarvis finishes speaking (disabled in nav_only)."""
+        if self.nav_only:
+            with self._lock:
+                self._followup_pending_after_tts = 0.0
+            return
         dur = self.followup_window_s if duration_s is None else float(duration_s)
         with self._lock:
             self._followup_pending_after_tts = dur
@@ -689,11 +845,43 @@ class VoiceEngine:
         except Exception:
             return False
 
-    def _transcribe_audio(self, audio_data):
-        if self.model is None or len(audio_data) == 0:
+    def _transcribe_with_vosk_grammar(self, audio_data):
+        """Recognize fixed-grammar command via Vosk; return empty string if unknown/OOV."""
+        if self.vosk_cmd_rec is None or audio_data is None or len(audio_data) == 0:
             return ""
-        segments, _ = self.model.transcribe(audio_data, language="en")
-        return " ".join(segment.text for segment in segments).strip()
+        try:
+            self.vosk_cmd_rec.Reset()
+            pcm16 = self._to_pcm16(audio_data)
+            self.vosk_cmd_rec.AcceptWaveform(pcm16.tobytes())
+            res = json.loads(self.vosk_cmd_rec.FinalResult() or "{}")
+            raw_text = str(res.get("text") or "").strip()
+            if not raw_text or "[unk]" in raw_text.split():
+                return ""
+            filtered = filter_voice_transcript(raw_text)
+            if filtered:
+                print(f"[Vosk Command]: {filtered!r}")
+            return filtered
+        except Exception as exc:
+            print(f"[Voice] Vosk command recognition failed ({exc}); falling back to Whisper.")
+            return ""
+
+    def _transcribe_audio(self, audio_data):
+        if audio_data is None or len(audio_data) == 0:
+            return ""
+        vosk_text = self._transcribe_with_vosk_grammar(audio_data)
+        if vosk_text:
+            return vosk_text
+        if self.model is None:
+            return ""
+        kwargs = {"language": "en"}
+        if self.whisper_initial_prompt:
+            kwargs["initial_prompt"] = self.whisper_initial_prompt
+        try:
+            segments, _ = self.model.transcribe(audio_data, **kwargs)
+        except TypeError:
+            segments, _ = self.model.transcribe(audio_data, language="en")
+        raw = " ".join(segment.text for segment in segments).strip()
+        return filter_voice_transcript(raw)
 
     def _drain_raw_queue(self, max_blocks=None):
         drained = 0

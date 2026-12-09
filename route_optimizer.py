@@ -333,6 +333,17 @@ class RouteOptimizer:
                     "is_water": tags.get("natural") == "water",
                 }
 
+        if self.main_gate is not None and "Main Gate" not in self.landmarks:
+            self.landmarks["Main Gate"] = {
+                "name": "Main Gate",
+                "way_id": "main_gate",
+                "lat": float(self.main_gate[0]),
+                "lon": float(self.main_gate[1]),
+                "has_entrance": True,
+                "type": "landmark",
+                "is_water": False,
+            }
+
         print(
             f"[Route Optimizer] Loaded '{osm_file}': "
             f"walk graph {len(self.graph.nodes)} nodes, {len(self.graph.edges)} edges "

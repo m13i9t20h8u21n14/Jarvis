@@ -28,7 +28,7 @@ def test_nav_vocabulary_covers_all_destinations_and_step_ranges():
         data = json.load(f)
     destinations = data["destinations"]
 
-    assert len(destinations) == 13
+    assert len(destinations) == 14
     vocab = set(assistant.build_nav_vocabulary("destinations.json"))
 
     expected_steps = list(range(1, 31)) + list(range(40, 501, 10))
@@ -68,6 +68,12 @@ def test_nav_vocabulary_covers_all_destinations_and_step_ranges():
     assert "Did you mean Shivakumar Swamiji Gadduge or Shri Atavi Shivayogi Gadduge?" in vocab
     assert "Water tank ahead in about 20 steps, slow down." in vocab
     assert "You are near Kalyani. Caution: water tank ahead. Stop here." in vocab
+    assert "Main Gate." in vocab
+    assert "GPS connected." in vocab
+    assert "GPS not connected." in vocab
+    assert "Say take me to, then a place name." in vocab
+    assert "Or say list places." in vocab
+    assert "Say list places to hear them." in vocab
 
 
 def test_build_alert_vocabulary_includes_nav_vocabulary():

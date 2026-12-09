@@ -168,6 +168,19 @@
         "pushkarini",
         "temple tank"
       ]
+    },
+    {
+      "osm_name": "Main Gate",
+      "spoken_name": "Main Gate",
+      "type": "landmark",
+      "aliases": [
+        "main gate",
+        "gate",
+        "main entrance",
+        "entrance gate",
+        "front gate",
+        "campus gate"
+      ]
     }
   ]
 }

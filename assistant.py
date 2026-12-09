@@ -18,8 +18,20 @@ import tempfile
 import edge_tts
 from collections import deque
 from itertools import count
-from voice_engine import VoiceEngine, resolve_wake_phrase, ensure_listening_beep_file
-from gps_receiver import start_gps_server, get_current_location, get_lan_ips, get_gpslogger_url
+from voice_engine import (
+    VoiceEngine,
+    build_nav_command_grammar,
+    ensure_listening_beep_file,
+    resolve_wake_phrase,
+)
+from gps_receiver import (
+    GPS_FILENAME,
+    ensure_gps_receiver,
+    get_current_location,
+    get_gpslogger_url,
+    get_lan_ips,
+    start_gps_server,
+)
 from risk_scoring import RiskScoringEngine
 from hazard_database import HazardDatabase
 from route_optimizer import RouteOptimizer, compute_calibrated_step_length
@@ -51,9 +63,19 @@ def parse_args(argv=None):
     parser.add_argument("--wake-engine", type=str, default=None, help="Wake engine: 'vosk' (default), 'porcupine', 'oww', or 'whisper'")
     parser.add_argument("--wake-phrase", type=str, default=None, help="Bundled openWakeWord fallback phrase/model (hey_jarvis, alexa, hey_mycroft)")
     parser.add_argument("--wake-model", type=str, default=None, help="Custom openWakeWord .onnx/.tflite model path (overrides config.json wake_model_path)")
+    parser.add_argument("--nav-only", dest="nav_only", action="store_true", default=None, help="Navigation-only mode (disable Gemini & 8s follow-up; keep obstacle alerts + Vosk grammar)")
+    parser.add_argument("--no-nav-only", dest="nav_only", action="store_false", help="Enable full Gemini + follow-up mode (overrides nav_only in config.json)")
     parser.add_argument("--debug-wake", dest="debug_wake", action="store_true", default=False, help="Print live wake diagnostics and speech-end-to-wake delay")
     args, _unknown = parser.parse_known_args(argv)
     return args
+
+
+def resolve_nav_only(args, config_data):
+    """Return CLI --nav-only/--no-nav-only override if supplied, otherwise config nav_only."""
+    cli_val = getattr(args, "nav_only", None) if args is not None else None
+    if cli_val is not None:
+        return bool(cli_val)
+    return get_nav_only(config_data)
 
 
 def resolve_microphone(args, config_data):
@@ -259,11 +281,11 @@ class ObstacleStabilizer:
         return True, dict(self.current)
 
 
-def route_user_command(question, navigator, loc=None, calibration_active=False):
+def route_user_command(question, navigator, loc=None, calibration_active=False, nav_only=False):
     """
     Route a user query explicitly to calibration, turn-by-turn navigation, or Gemini.
-    Only explicit navigation patterns trigger TurnByTurnNavigator; all general questions
-    (e.g. 'Can you find my wallet?') route to Gemini.
+    Only explicit navigation patterns trigger TurnByTurnNavigator; in nav_only mode,
+    nothing ever routes to Gemini.
     Returns (route_target, payload):
       - ('calibrate_start', None)
       - ('calibrate_done', None)
@@ -272,6 +294,8 @@ def route_user_command(question, navigator, loc=None, calibration_active=False):
     """
     q_lower = " ".join(str(question or "").lower().strip().split())
     if not q_lower:
+        if nav_only:
+            return "nav", ["Say take me to, then a place name.", "Or say list places."]
         return "gemini", None
 
     if re.search(r"\bcalibrate\s+steps?\b", q_lower):
@@ -282,7 +306,12 @@ def route_user_command(question, navigator, loc=None, calibration_active=False):
 
     handled_nav, nav_msgs = navigator.handle_command(question, loc=loc)
     if handled_nav:
+        if nav_only and nav_msgs == ["I don't know that place."]:
+            return "nav", ["I don't know that place.", "Say list places to hear them."]
         return "nav", nav_msgs
+
+    if nav_only:
+        return "nav", ["Say take me to, then a place name.", "Or say list places."]
 
     return "gemini", None
 
@@ -298,6 +327,7 @@ from config_manager import (
     set_active_mode,
     get_step_length,
     set_step_length,
+    get_nav_only,
     get_nav_tuning,
     get_camera_url,
     get_show_window,
@@ -441,6 +471,11 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         "Caution: water tank ahead.",
         "Stop here.",
         "Water tank ahead in about 20 steps, slow down.",
+        "Say take me to, then a place name.",
+        "Or say list places.",
+        "Say list places to hear them.",
+        "GPS connected.",
+        "GPS not connected.",
     }
 
     for n in NAV_STEP_VALUES:
@@ -1202,6 +1237,7 @@ def main():
 
     args = parse_args()
     show_window = resolve_show_window(args, APP_CONFIG)
+    active_nav_only = resolve_nav_only(args, APP_CONFIG)
     use_cuda_half = torch.cuda.is_available()
     
     speak("Initializing protocols, sir. Please wait while I load the 3D vision systems. This may take a moment.", allow_network=False)
@@ -1241,8 +1277,12 @@ def main():
     tts_thread.start()
     
     # --- INITIALIZE ADVANCED NAVIGATION MODULES ---
-    print("Starting GPS Server...")
-    start_gps_server(port=8081)
+    print("Checking GPS Receiver on port 8081...")
+    _gps_srv, started_gps = ensure_gps_receiver(port=8081, filename=GPS_FILENAME, print_urls=False)
+    if started_gps:
+        print("[GPS] Started local GPS receiver on http://127.0.0.1:8081")
+    else:
+        print("[GPS] Existing GPS receiver detected on port 8081; reusing it.")
     
     risk_engine = RiskScoringEngine()
     hazard_db = HazardDatabase()
@@ -1268,6 +1308,7 @@ def main():
     wake_engine_cfg = getattr(args, "wake_engine", None) or get_wake_engine(APP_CONFIG)
     wake_phrase_cfg = getattr(args, "wake_phrase", None) or get_wake_phrase(APP_CONFIG)
     wake_model_cfg = getattr(args, "wake_model", None) or get_wake_model_path(APP_CONFIG)
+    nav_command_grammar, nav_whisper_prompt = build_nav_command_grammar("destinations.json")
     voice_engine = VoiceEngine(
         wake_engine=wake_engine_cfg,
         wake_keyword=get_wake_keyword(APP_CONFIG),
@@ -1284,6 +1325,9 @@ def main():
         microphone=resolve_microphone(args, APP_CONFIG),
         vad_min_rms=get_vad_min_rms(APP_CONFIG),
         debug_wake=getattr(args, "debug_wake", False),
+        command_grammar=nav_command_grammar if active_nav_only else None,
+        whisper_initial_prompt=nav_whisper_prompt,
+        nav_only=active_nav_only,
         on_mic_error=lambda _err: speak("Microphone not available.", allow_network=False),
         on_empty_command=lambda: speak("I didn't catch that.", allow_network=False),
         is_tts_busy_fn=lambda: (is_speaking or not tts_queue.empty()),
@@ -1295,28 +1339,32 @@ def main():
     t.start()
     
     cam_height = float(active_profile.get("camera_height_meters", 1.25))
-    lan_ips = get_lan_ips()
     wake_display = voice_engine.display_phrase
+    nav_mode_note = "Nav only mode. " if active_nav_only else ""
     speak(
-        f"Systems online. {active_mode.capitalize()} mode. I am scanning the area. "
-        f"Say '{wake_display}' if you need my assistance.",
+        f"Jarvis online. {nav_mode_note}Say {wake_display}.",
         allow_network=False,
     )
     print("\n" + "="*60)
-    print(f"SAY '{wake_display.upper()}' to ask a question, or press ENTER as a backup.")
-    print(f"CAMERA HEIGHT: {cam_height:.2f} m ({active_mode} profile)")
+    print(f"SAY '{wake_display.upper()}' to issue a command, or press ENTER as a backup.")
+    print(f"MODE: {active_mode.capitalize()} | NAV-ONLY: {'ON (no Gemini)' if active_nav_only else 'OFF'} | CAMERA HEIGHT: {cam_height:.2f} m")
     print(f"DISPLAY WINDOW (--no-show to hide): {'ON' if show_window else 'OFF (headless low-latency)'}")
-    print("GPSLOGGER PHONE URL:")
-    for ip in lan_ips:
-        print(f"  {get_gpslogger_url(ip, 8081)}")
+    print("USB GPS BRIDGE: python tools/adb_gps_bridge.py -> http://127.0.0.1:8081")
     print("Type 'quit' and press ENTER to exit.")
     print("="*60 + "\n")
 
-    # If no fix has arrived 30 s after startup, speak "Location not available." once
+    # Announce GPS connection status once at startup (immediately if valid, or within 30 s)
     def check_initial_gps():
-        time.sleep(30.0)
-        if not quit_flag and get_current_location() is None:
-            speak("Location not available.", allow_network=False)
+        deadline = time.time() + 30.0
+        while not quit_flag:
+            valid_fix, _ = route_optimizer.validate_gps_fix(get_current_location())
+            if valid_fix:
+                speak("GPS connected.", allow_network=False)
+                return
+            if time.time() >= deadline:
+                speak("GPS not connected.", allow_network=False)
+                return
+            time.sleep(0.5)
 
     threading.Thread(target=check_initial_gps, daemon=True).start()
     
@@ -1454,6 +1502,7 @@ def main():
                     navigator,
                     loc=get_current_location(),
                     calibration_active=(calibration_start_fix is not None),
+                    nav_only=active_nav_only,
                 )
                 if route_target == "calibrate_start":
                     loc = get_current_location()
@@ -1491,6 +1540,12 @@ def main():
                     last_warning_time = time.time()
                     continue
 
+                if active_nav_only:
+                    speak("Say take me to, then a place name.", allow_network=False)
+                    speak("Or say list places.", allow_network=False)
+                    last_warning_time = time.time()
+                    continue
+
                 # Save current frame
                 image_path = "temp_capture.jpg"
                 cv2.imwrite(image_path, frame)
@@ -1508,7 +1563,7 @@ def main():
                 last_warning_time = time.time()
                 continue
             finally:
-                if from_voice and not quit_flag:
+                if from_voice and not quit_flag and not active_nav_only:
                     voice_engine.open_followup_window()
             
         # --- Navigation Mode ---

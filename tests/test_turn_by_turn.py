@@ -86,8 +86,8 @@ def test_commands_aliases_and_disambiguation():
         ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
         nav = TurnByTurnNavigator(ro, step_length=0.75, destinations_path=str(PROJECT_ROOT / "destinations.json"), log_path=log_path)
 
-        # Ensure all 13 destinations loaded and spoken names are normalized (not raw ALL-CAPS)
-        assert len(nav.destinations) == 13
+        # Ensure all 14 destinations loaded and spoken names are normalized (not raw ALL-CAPS)
+        assert len(nav.destinations) == 14
         for d in nav.destinations:
             assert not d["spoken_name"].isupper(), f"Unnormalized ALL-CAPS spoken_name: {d['spoken_name']}"
 
@@ -100,6 +100,7 @@ def test_commands_aliases_and_disambiguation():
             ("take me to kalyana mandapa", "Kalyana Mantapa"),
             ("take me to shivakumar gaddugay", "Shivakumar Swamiji Gadduge"),
             ("take me to kalyani", "Kalyani"),
+            ("take me to main gate", "Main Gate"),
         ]:
             clean_q = q.replace("take me to ", "")
             status, m = match_destination(clean_q, nav.destinations)

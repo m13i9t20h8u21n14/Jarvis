@@ -669,6 +669,25 @@ class TurnByTurnNavigator:
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
+        # 4b. How far (remaining steps along active route)
+        if re.search(r"\bhow\s+far\b", q):
+            self.logger.log("command", text, loc=loc)
+            if not self.active or not self.current_dest or not self.route_details:
+                msg = "No active navigation."
+                self.logger.log("instruction", msg, loc=loc)
+                return True, [msg]
+            rem_total_m = self.total_road_m + float(self.route_details.get("last_leg_m", 0.0))
+            valid, _err = self.ro.validate_gps_fix(loc)
+            if valid and self.route_line_proj is not None:
+                fix, _age = self._extract_fix(loc)
+                _xt, prog_m = self.route_line_proj.project(float(fix["lat"]), float(fix["lon"]))
+                rem_total_m = max(0.0, self.total_road_m - prog_m) + float(self.route_details.get("last_leg_m", 0.0))
+            rem_steps = max(1, int(round(rem_total_m / self.step_length)))
+            step_word = "step" if rem_steps == 1 else "steps"
+            msg = f"{rem_steps} {step_word} to {self.current_dest['spoken_name']}."
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
+
         # 5. Explicit destination navigation commands only (do not hijack "find ..." or general questions)
         nav_match = re.search(
             r"\b(take\s+me\s+to|go\s+to|navigate\s+to|guide\s+me\s+to)\s+(the\s+)?(.+)",

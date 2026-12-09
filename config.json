@@ -1,5 +1,6 @@
 {
   "current_mode": "outdoor",
+  "nav_only": true,
   "debug_depth": false,
   "debug_stairs": false,
   "step_length_meters": 0.75,
@@ -7,7 +8,7 @@
   "water_caution_radius_meters": 25.0,
   "turn_now_distance_meters": 7.0,
   "dataset_root": "../jarvis_datasets",
-  "camera_url": "http://10.136.120.184:8080/video",
+  "camera_url": "http://192.0.0.4:8080/video",
   "show_window": true,
   "microphone": "Microphone Array",
   "wake_engine": "vosk",

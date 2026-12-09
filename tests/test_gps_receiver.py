@@ -12,6 +12,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from gps_receiver import (
+    ensure_gps_receiver,
     start_gps_server,
     get_current_location,
     save_latest_gps,
@@ -280,6 +281,23 @@ def test_future_dated_fix_rejected_and_cleared_on_startup():
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_ensure_gps_receiver_reuses_existing_port():
+    """Calling ensure_gps_receiver twice on the same port detects the running listener instead of raising OSError."""
+    tmp_file = "test_ensure_gps.json"
+    if os.path.exists(tmp_file):
+        os.remove(tmp_file)
+    port = TEST_PORT + 3
+    srv1, started1 = ensure_gps_receiver(port=port, filename=tmp_file, print_urls=False)
+    assert started1 is True and srv1 is not None
+    try:
+        srv2, started2 = ensure_gps_receiver(port=port, filename=tmp_file, print_urls=False)
+        assert started2 is False and srv2 is None
+    finally:
+        srv1.shutdown()
+        if os.path.exists(tmp_file):
+            os.remove(tmp_file)
+
+
 if __name__ == "__main__":
     print("=== RUNNING GPS RECEIVER TEST SUITE ===")
     test_missing_file()
@@ -287,4 +305,5 @@ if __name__ == "__main__":
     test_curl_endpoints()
     test_startup_helpers()
     test_future_dated_fix_rejected_and_cleared_on_startup()
+    test_ensure_gps_receiver_reuses_existing_port()
     print("\n=== ALL GPS RECEIVER TESTS PASSED SUCCESSFULLY! ===")

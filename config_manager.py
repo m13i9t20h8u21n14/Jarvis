@@ -48,6 +48,7 @@ DEFAULT_MODES = {
 
 DEFAULT_CONFIG = {
     "current_mode": "outdoor",
+    "nav_only": True,
     "debug_depth": False,
     "debug_stairs": False,
     "step_length_meters": 0.75,
@@ -170,6 +171,13 @@ def get_nav_tuning(config_data=None, path=None):
         "water_caution_radius_m": max(1.0, water_caution_m),
         "turn_now_distance_m": max(1.0, turn_now_m),
     }
+
+def get_nav_only(config_data=None, path=None):
+    """Return whether outdoor nav-only mode (no Gemini calls, Vosk command grammar) is enabled."""
+    if config_data is None:
+        config_data = load_config(path)
+    return bool(config_data.get("nav_only", True))
+
 
 def set_step_length(step_length_meters, path=None):
     step_length_meters = float(step_length_meters)

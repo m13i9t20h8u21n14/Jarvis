@@ -18,7 +18,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from gps_receiver import GPS_FILENAME, get_current_location, sanitize_gps_file, start_gps_server
+from gps_receiver import (
+    GPS_FILENAME,
+    ensure_gps_receiver,
+    get_current_location,
+    is_port_accepting_local,
+    sanitize_gps_file,
+    start_gps_server,
+)
 
 
 DEFAULT_ADB_CANDIDATES = (
@@ -142,33 +149,6 @@ def check_phone_clock_skew(adb_path, serial, max_skew_sec=5.0, timeout=5.0):
             flush=True,
         )
     return delta_s
-
-
-def is_port_accepting_local(port, host="127.0.0.1", timeout=0.4):
-    """Return True if a local server is already listening on host:port."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    try:
-        sock.connect((host, int(port)))
-        return True
-    except OSError:
-        return False
-    finally:
-        sock.close()
-
-
-def ensure_gps_receiver(port=8081, filename=GPS_FILENAME):
-    """
-    Start gps_receiver.py on `port`, or confirm an existing receiver is already running there.
-    Returns (server_or_none, started_here_bool).
-    """
-    try:
-        server = start_gps_server(port=int(port), filename=filename, print_urls=False)
-        return server, True
-    except OSError:
-        if is_port_accepting_local(port):
-            return None, False
-        raise
 
 
 def run_usb_bridge(

@@ -426,6 +426,37 @@ def start_gps_server(port=8081, filename=GPS_FILENAME, print_urls=True):
     thread.start()
     return httpd
 
+
+def is_port_accepting_local(port, host="127.0.0.1", timeout=0.4):
+    """Return True if a local server is already listening on host:port."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((host, int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def ensure_gps_receiver(port=8081, filename=GPS_FILENAME, print_urls=False):
+    """
+    Start gps_receiver.py on `port`, or confirm an existing receiver is already running there
+    (e.g. tools/adb_gps_bridge.py). Returns (server_or_none, started_here_bool).
+    """
+    if is_port_accepting_local(port):
+        sanitize_gps_file(filename=filename)
+        return None, False
+    try:
+        server = start_gps_server(port=int(port), filename=filename, print_urls=print_urls)
+        return server, True
+    except OSError:
+        if is_port_accepting_local(port):
+            sanitize_gps_file(filename=filename)
+            return None, False
+        raise
+
 if __name__ == "__main__":
     server = start_gps_server(port=8081)
     try:
