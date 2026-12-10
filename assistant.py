@@ -81,9 +81,16 @@ def parse_args(argv=None):
     parser.add_argument("--nav-only", dest="nav_only", action="store_true", default=None, help="Navigation-only mode (disable Gemini & 8s follow-up; keep obstacle alerts + Vosk grammar)")
     parser.add_argument("--no-nav-only", dest="nav_only", action="store_false", help="Enable full Gemini + follow-up mode (overrides nav_only in config.json)")
     parser.add_argument("--no-camera", dest="no_camera", action="store_true", default=False, help="Skip camera, YOLO, and depth models (GPS + voice + TTS navigation only)")
+    parser.add_argument("--campus", type=str, default=None, help="Active campus: 'siddaganga_mutt' (default) or 'college'")
     parser.add_argument("--debug-wake", dest="debug_wake", action="store_true", default=False, help="Print live wake diagnostics and speech-end-to-wake delay")
     args, _unknown = parser.parse_known_args(argv)
     return args
+
+
+def resolve_active_campus(args, config_data):
+    """Return resolved campus file metadata from CLI --campus override or config.json active_campus."""
+    cli_campus = getattr(args, "campus", None) if args is not None else None
+    return get_campus_files(campus=cli_campus, config_data=config_data)
 
 
 def resolve_nav_only(args, config_data):
@@ -518,6 +525,8 @@ from config_manager import (
     set_step_length,
     get_nav_only,
     get_nav_tuning,
+    get_active_campus,
+    get_campus_files,
     get_camera_url,
     get_show_window,
     get_microphone,
@@ -660,6 +669,8 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         "Turn left.",
         "Turn right.",
         "Turn around.",
+        "Keep turning left.",
+        "Keep turning right.",
         "Bear left.",
         "Bear right.",
         "Make a U-turn.",
@@ -669,14 +680,20 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         "From you.",
         "Starting.",
         "Recalculating.",
+        "I can't find a path from here. Move to the nearest road and try again.",
         "Waiting for location.",
         "Waiting for GPS.",
         "GPS signal too weak. Move to open sky and try again.",
         "Compass readings are unstable. Calibrate compass.",
         "Navigation is only available inside Siddaganga Mutt.",
+        "Navigation is only available inside Siddaganga Institute of Technology.",
         "You have left Siddaganga Mutt.",
+        "You have left Siddaganga Institute of Technology.",
+        "Siddaganga Mutt.",
+        "Siddaganga Institute of Technology.",
         "You are about.",
         "outside Siddaganga Mutt.",
+        "outside Siddaganga Institute of Technology.",
         "Navigation stopped.",
         "I don't know that place.",
         "No active navigation.",
@@ -840,8 +857,8 @@ def decompose_tts_fragments(sentence, cache_dir=TTS_CACHE_DIR):
         rel_cap = "Straight ahead." if rel == "straight ahead" else f"{rel.capitalize()}."
         return [f"{bldg} entrance.", _step_fragment(n), rel_cap]
 
-    # "You are about <N> metres outside Siddaganga Mutt."
-    m = re.match(r"^You are about\s+(\d+)\s+metres?\s+outside Siddaganga Mutt\.?$", norm, flags=re.IGNORECASE)
+    # "You are about <N> metres outside <campus>."
+    m = re.match(r"^You are about\s+(\d+)\s+metres?\s+outside\s+(.+?)\.?$", norm, flags=re.IGNORECASE)
     if m:
         raw_m = max(1, int(m.group(1)))
         if raw_m <= 30:
@@ -851,13 +868,16 @@ def decompose_tts_fragments(sentence, cache_dir=TTS_CACHE_DIR):
         else:
             q_m = min(5000, max(600, int(round(raw_m / 100.0) * 100)))
         unit = "metre" if q_m == 1 else "metres"
-        return ["You are about.", f"{q_m} {unit}.", "outside Siddaganga Mutt."]
+        return ["You are about.", f"{q_m} {unit}.", f"outside {m.group(2).strip()}."]
 
     return [norm]
 
 
-def build_alert_vocabulary(config_data, class_names=None, destinations_path="destinations.json"):
+def build_alert_vocabulary(config_data, class_names=None, destinations_path=None, graph_path=None):
     """Build the fixed hazard, status, and campus navigation vocabulary for Edge-TTS caching."""
+    campus_files = get_campus_files(config_data=config_data)
+    destinations_path = destinations_path or campus_files["destinations_file"]
+    graph_path = graph_path or campus_files["graph_file"]
     phrases = set()
     commands = ["Stop.", "Move left.", "Move right."]
     locations = ["ahead", "left", "right"]
@@ -947,7 +967,7 @@ def build_alert_vocabulary(config_data, class_names=None, destinations_path="des
         "Say 'computer' if you need my assistance.",
     ]
     phrases.update(fixed_phrases)
-    phrases.update(build_nav_vocabulary(destinations_path=destinations_path))
+    phrases.update(build_nav_vocabulary(destinations_path=destinations_path, graph_path=graph_path))
     return sorted(phrases)
 
 def trim_mp3_silence(mp3_path, threshold_s16=350, pad_ms=20, min_save_ms=60):
@@ -1104,6 +1124,9 @@ def _enqueue_tts(text, allow_network=True, priority=PRIORITY_SYSTEM, enqueued_at
     with tts_queue.mutex:
         if prio == PRIORITY_HAZARD:
             if any(it[0] == PRIORITY_HAZARD and it[2] == clean for it in tts_queue.queue):
+                return False
+        else:
+            if any(it[0] != PRIORITY_HAZARD and it[2] == clean for it in tts_queue.queue):
                 return False
         tts_queue._put(entry)
         tts_queue.unfinished_tasks += 1
@@ -1337,6 +1360,12 @@ def tts_loop():
                     print(f"[TTS Drop Stale Hazard] age={age_s:.2f}s -> \"{text_to_speak}\"")
                     continue
 
+            if item_priority == PRIORITY_NAV and enqueued_at is not None:
+                age_s = time.perf_counter() - enqueued_at
+                if age_s > 3.0:
+                    print(f"[TTS Drop Stale Nav] age={age_s:.2f}s -> \"{text_to_speak}\"")
+                    continue
+
             current_tts_priority = item_priority
             is_speaking = True
 
@@ -1530,10 +1559,12 @@ def main():
     global quit_flag, question_queue, APP_CONFIG, DEBUG_DEPTH, DEBUG_STAIRS, last_hazard_spoken_time
 
     args = parse_args()
+    campus_files = resolve_active_campus(args, APP_CONFIG)
     no_camera = bool(getattr(args, "no_camera", False))
     show_window = False if no_camera else resolve_show_window(args, APP_CONFIG)
     active_nav_only = resolve_nav_only(args, APP_CONFIG)
     use_cuda_half = torch.cuda.is_available()
+    print(f"[Campus] Active campus: {campus_files['display_name']} ({campus_files['key']})")
 
     active_mode = get_active_mode(APP_CONFIG)
     active_profile = get_active_profile(APP_CONFIG, active_mode)
@@ -1576,7 +1607,14 @@ def main():
     # Pre-generate fixed alert vocabulary audio cache & listening/warning beeps before starting live scan
     ensure_listening_beep_file(TTS_CACHE_DIR)
     ensure_critical_warning_beep_file(TTS_CACHE_DIR)
-    pregenerate_tts_cache(build_alert_vocabulary(APP_CONFIG, class_names))
+    pregenerate_tts_cache(
+        build_alert_vocabulary(
+            APP_CONFIG,
+            class_names,
+            destinations_path=campus_files["destinations_file"],
+            graph_path=campus_files["graph_file"],
+        )
+    )
 
     # Start TTS loop thread early so camera retry & startup notices are spoken
     tts_thread = threading.Thread(target=tts_loop, daemon=True)
@@ -1595,12 +1633,16 @@ def main():
     nav_tuning = get_nav_tuning(APP_CONFIG)
     route_optimizer = RouteOptimizer(
         hazard_db,
+        osm_file=campus_files["osm_file"],
+        graph_json_file=campus_files["graph_file"],
+        campus_name=campus_files["display_name"],
         max_fix_accuracy_m=nav_tuning["gps_max_accuracy_m"],
         start_max_accuracy_m=nav_tuning["gps_start_max_accuracy_m"],
     )
     navigator = TurnByTurnNavigator(
         route_optimizer,
         step_length=get_step_length(APP_CONFIG),
+        destinations_path=campus_files["destinations_file"],
         arrival_radius_m=nav_tuning["arrival_radius_m"],
         turn_now_distance_m=nav_tuning["turn_now_distance_m"],
         water_caution_radius_m=nav_tuning["water_caution_radius_m"],
@@ -1628,7 +1670,10 @@ def main():
     wake_engine_cfg = getattr(args, "wake_engine", None) or get_wake_engine(APP_CONFIG)
     wake_phrase_cfg = getattr(args, "wake_phrase", None) or get_wake_phrase(APP_CONFIG)
     wake_model_cfg = getattr(args, "wake_model", None) or get_wake_model_path(APP_CONFIG)
-    nav_command_grammar, nav_whisper_prompt = build_nav_command_grammar("destinations.json")
+    nav_command_grammar, nav_whisper_prompt = build_nav_command_grammar(
+        campus_files["destinations_file"],
+        campus_name=campus_files["display_name"],
+    )
     voice_engine = VoiceEngine(
         wake_engine=wake_engine_cfg,
         wake_keyword=get_wake_keyword(APP_CONFIG),
@@ -1663,10 +1708,11 @@ def main():
     wake_display = voice_engine.display_phrase
     nav_mode_note = "Nav only mode. " if active_nav_only else ""
     speak(
-        f"Jarvis online. {nav_mode_note}Say {wake_display}.",
+        f"Jarvis online. {campus_files['display_name']}. {nav_mode_note}Say {wake_display}.",
         allow_network=False,
     )
     print("\n" + "="*60)
+    print(f"CAMPUS: {campus_files['display_name']} ({campus_files['key']})")
     print(f"SAY '{wake_display.upper()}' to issue a command, or press ENTER as a backup.")
     print(f"MODE: {active_mode.capitalize()} | NAV-ONLY: {'ON (no Gemini)' if active_nav_only else 'OFF'} | CAMERA HEIGHT: {cam_height:.2f} m")
     print(f"DISPLAY WINDOW (--no-show to hide): {'ON' if show_window else 'OFF (headless low-latency)'}")

@@ -554,22 +554,29 @@ def test_vosk_rejects_multi_phrase_word_salad_and_whisper_filters():
     assert res_ok["source"] == "vosk"
     assert abs(res_ok["confidence"] - 0.95) < 1e-6
 
-    # 9th: Vosk heard nothing ("") -> Whisper runs, hallucination "thank you very much" blocked
+    # 9th..10th in nav_only=True: even when Vosk hears nothing (""), Whisper MUST NEVER be called
+    res_empty_nav = ve.transcribe_command_with_confidence(audio)
+    assert res_empty_nav["text"] == ""
+    assert res_empty_nav["source"] == "vosk_empty"
+    assert len(whisper_calls) == 0
+
+    # Switch nav_only=False -> Whisper hallucination & no_speech_prob filters still run
+    ve.nav_only = False
     res_h1 = ve.transcribe_command_with_confidence(audio)
     assert res_h1["text"] == ""
     assert len(whisper_calls) == 1
 
-    # 10th: no_speech_prob > 0.5 rejected
+    # no_speech_prob > 0.5 rejected
     res_ns = ve.transcribe_command_with_confidence(audio)
     assert res_ns["text"] == ""
     assert len(whisper_calls) == 2
 
-    # 11th: "see you in the next video" rejected
+    # "see you in the next video" rejected
     res_h2 = ve.transcribe_command_with_confidence(audio)
     assert res_h2["text"] == ""
     assert len(whisper_calls) == 3
 
-    # 12th: valid Whisper command with low no_speech_prob succeeds
+    # Valid Whisper command with low no_speech_prob succeeds when nav_only=False
     res_w_ok = ve.transcribe_command_with_confidence(audio)
     assert res_w_ok["text"] == "take me to post office"
     assert res_w_ok["source"] == "whisper"

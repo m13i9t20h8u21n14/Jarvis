@@ -1,5 +1,6 @@
 import csv
 import difflib
+import json
 import math
 import os
 import xml.etree.ElementTree as ET
@@ -36,6 +37,7 @@ ALLOWED_WALK_HIGHWAYS = {
     "footway",
     "path",
     "steps",
+    "pedestrian",
 }
 
 MIN_STEP_LENGTH_M = 0.5
@@ -71,10 +73,14 @@ class RouteOptimizer:
         risk_csv: str = None,
         max_fix_accuracy_m: float = None,
         start_max_accuracy_m: float = None,
+        graph_json_file: str = None,
+        campus_name: str = None,
     ):
         self.hazard_db = hazard_db
         self.osm_file = osm_file
         self.risk_csv = risk_csv
+        self.graph_json_file = graph_json_file
+        self.campus_display_name = campus_name or "Siddaganga Mutt"
 
         tuning = _get_nav_tuning() if _get_nav_tuning is not None else {}
         self.max_fix_accuracy_m = float(
@@ -98,6 +104,7 @@ class RouteOptimizer:
         self.start_poly_proj = None
         self.stop_poly_proj = None
         self._to_metric_crs = None
+        self.campus_boundary_coords = []
 
         self.destinations = {}
         self.landmarks = {}
@@ -113,7 +120,7 @@ class RouteOptimizer:
         self._recent_valid_fixes = []
 
         if osm_file and os.path.exists(osm_file):
-            self.load_campus_map(osm_file)
+            self.load_campus_map(osm_file, graph_json_file=graph_json_file)
         else:
             print(f"[Route Optimizer] Warning: '{osm_file}' not found.")
 
@@ -189,8 +196,70 @@ class RouteOptimizer:
 
         return max(csv_pen, hw_pen)
 
-    def load_campus_map(self, osm_file="siddaganga.osm"):
-        """Load Siddaganga Mutt boundary, building targets, and penalized local walk graph."""
+    def _merge_custom_graph_edges(self, graph_json_file):
+        """Merge custom GPS-recorded footpath edges (custom=True) from graph JSON into self.graph."""
+        if not graph_json_file or not os.path.exists(graph_json_file) or self.graph is None:
+            return 0
+        try:
+            with open(graph_json_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            print(f"[Route Optimizer] Warning: failed reading graph JSON '{graph_json_file}': {exc}")
+            return 0
+
+        node_coords = {}
+        for nd in data.get("nodes", []):
+            nid = nd.get("id")
+            if nid is not None and nd.get("lat") is not None and nd.get("lon") is not None:
+                node_coords[str(nid)] = (float(nd["lat"]), float(nd["lon"]))
+
+        added = 0
+        for edge in data.get("edges", []):
+            if not edge.get("custom"):
+                continue
+            geom = edge.get("geometry") or []
+            if len(geom) < 2:
+                continue
+            u_raw, v_raw = edge.get("u"), edge.get("v")
+            u_id = int(u_raw) if str(u_raw).lstrip("-").isdigit() else str(u_raw)
+            v_id = int(v_raw) if str(v_raw).lstrip("-").isdigit() else str(v_raw)
+            if u_id not in self.graph.nodes:
+                u_lat, u_lon = node_coords.get(str(u_raw), (float(geom[0][0]), float(geom[0][1])))
+                self.graph.add_node(u_id, y=float(u_lat), x=float(u_lon))
+            if v_id not in self.graph.nodes:
+                v_lat, v_lon = node_coords.get(str(v_raw), (float(geom[-1][0]), float(geom[-1][1])))
+                self.graph.add_node(v_id, y=float(v_lat), x=float(v_lon))
+
+            pts_lonlat = [(float(pt[1]), float(pt[0])) for pt in geom]
+            length_m = float(edge.get("length_m") or self._polyline_haversine_m(pts_lonlat) or 1.0)
+            pen = float(edge.get("road_penalty", 1.0))
+            hw = edge.get("highway", "footway")
+            nm = edge.get("name", "Campus Footpath")
+            self.graph.add_edge(
+                u_id,
+                v_id,
+                length=length_m,
+                safe_weight=length_m * pen,
+                road_penalty=pen,
+                highway=hw,
+                name=nm,
+                geometry=LineString(pts_lonlat),
+            )
+            self.graph.add_edge(
+                v_id,
+                u_id,
+                length=length_m,
+                safe_weight=length_m * pen,
+                road_penalty=pen,
+                highway=hw,
+                name=nm,
+                geometry=LineString(list(reversed(pts_lonlat))),
+            )
+            added += 1
+        return added
+
+    def load_campus_map(self, osm_file="siddaganga.osm", graph_json_file=None):
+        """Load campus boundary polygon (or bbox fallback), destinations, and penalized walk graph."""
         if not OSMNX_AVAILABLE:
             return False
         if not os.path.exists(osm_file):
@@ -201,6 +270,7 @@ class RouteOptimizer:
         root = tree.getroot()
 
         xml_nodes = {}
+        gate_candidates = []
         for n in root.findall("node"):
             nid = n.get("id")
             tags = {t.get("k"): t.get("v") for t in n.findall("tag")}
@@ -209,22 +279,66 @@ class RouteOptimizer:
             xml_nodes[nid] = (lat, lon, tags)
             if tags.get("name", "").strip().lower() == "main gate" and self.main_gate is None:
                 self.main_gate = (lat, lon)
+            elif tags.get("barrier") in ("gate", "lift_gate"):
+                gate_candidates.append((nid, lat, lon, tags.get("barrier")))
 
         xml_ways = []
-        boundary_coords = None
+        mutt_boundary = None
+        mutt_boundary_name = None
+        edu_boundary = None
+        edu_boundary_name = None
         for w in root.findall("way"):
             wid = w.get("id")
             nds = [nd.get("ref") for nd in w.findall("nd")]
             tags = {t.get("k"): t.get("v") for t in w.findall("tag")}
             xml_ways.append((wid, nds, tags))
-            if tags.get("name") == "Siddaganga Mutt" and len(nds) >= 4 and nds[0] == nds[-1]:
-                coords = [(xml_nodes[r][1], xml_nodes[r][0]) for r in nds if r in xml_nodes]
-                if len(coords) >= 4:
-                    boundary_coords = coords
+            is_closed = len(nds) >= 4 and nds[0] == nds[-1]
+            if not is_closed:
+                continue
+            coords = [(xml_nodes[r][1], xml_nodes[r][0]) for r in nds if r in xml_nodes]
+            if len(coords) < 4:
+                continue
+            if tags.get("name") == "Siddaganga Mutt" and mutt_boundary is None:
+                mutt_boundary = coords
+                mutt_boundary_name = "Siddaganga Mutt"
+            elif (
+                tags.get("amenity") in ("university", "college", "school", "campus")
+                or tags.get("education") in ("university", "college")
+                or tags.get("landuse") in ("education", "campus")
+            ):
+                if edu_boundary is None or len(coords) > len(edu_boundary):
+                    edu_boundary = coords
+                    edu_boundary_name = (tags.get("name") or "").strip() or None
 
+        boundary_coords = mutt_boundary or edu_boundary
+        boundary_name = mutt_boundary_name or edu_boundary_name
         if boundary_coords is None:
-            raise ValueError(f"Closed campus boundary way 'Siddaganga Mutt' not found in '{osm_file}'.")
+            # Fallback to OSM <bounds> or node bounding box
+            bounds_el = root.find("bounds")
+            if bounds_el is not None:
+                min_lat = float(bounds_el.get("minlat"))
+                min_lon = float(bounds_el.get("minlon"))
+                max_lat = float(bounds_el.get("maxlat"))
+                max_lon = float(bounds_el.get("maxlon"))
+            elif xml_nodes:
+                all_lats = [v[0] for v in xml_nodes.values()]
+                all_lons = [v[1] for v in xml_nodes.values()]
+                min_lat, max_lat = min(all_lats), max(all_lats)
+                min_lon, max_lon = min(all_lons), max(all_lons)
+            else:
+                raise ValueError(f"Campus boundary and node coordinates missing in '{osm_file}'.")
+            boundary_coords = [
+                (min_lon, min_lat),
+                (max_lon, min_lat),
+                (max_lon, max_lat),
+                (min_lon, max_lat),
+                (min_lon, min_lat),
+            ]
+            boundary_name = os.path.splitext(os.path.basename(osm_file))[0].replace("_", " ").title()
 
+        if boundary_name and (not self.campus_display_name or self.campus_display_name == "Siddaganga Mutt"):
+            self.campus_display_name = boundary_name
+        self.campus_boundary_coords = [(lat, lon) for lon, lat in boundary_coords]
         self.campus_polygon = Polygon(boundary_coords)
 
         # Load unsimplified XML graph and project campus boundary into metric UTM CRS
@@ -345,7 +459,11 @@ class RouteOptimizer:
                     "type": "building",
                     "is_water": tags.get("natural") == "water",
                 }
-            elif "highway" not in tags and tags.get("landuse") != "religious":
+            elif (
+                "highway" not in tags
+                and tags.get("landuse") not in ("religious", "education", "campus")
+                and tags.get("amenity") not in ("university", "college", "school", "campus")
+            ):
                 self.landmarks[b_name] = {
                     "name": b_name,
                     "way_id": wid,
@@ -355,6 +473,19 @@ class RouteOptimizer:
                     "type": "landmark",
                     "is_water": tags.get("natural") == "water",
                 }
+
+        if self.main_gate is None and gate_candidates and self.graph is not None and len(self.graph.nodes) > 0:
+            # Prefer a barrier gate inside the shrunk start geofence (closest to campus buildings if several)
+            inside_gates = [g for g in gate_candidates if self.is_inside_start_geofence(g[1], g[2])]
+            if inside_gates and self.destinations:
+                mean_lat = sum(d["lat"] for d in self.destinations.values()) / len(self.destinations)
+                mean_lon = sum(d["lon"] for d in self.destinations.values()) / len(self.destinations)
+                pick = min(inside_gates, key=lambda g: self.haversine(g[1], g[2], mean_lat, mean_lon))
+            elif inside_gates:
+                pick = inside_gates[0]
+            else:
+                pick = gate_candidates[0]
+            self.main_gate = (pick[1], pick[2])
 
         if self.main_gate is not None and "Main Gate" not in self.landmarks:
             self.landmarks["Main Gate"] = {
@@ -366,6 +497,12 @@ class RouteOptimizer:
                 "type": "landmark",
                 "is_water": False,
             }
+
+        custom_added = self._merge_custom_graph_edges(graph_json_file or self.graph_json_file)
+        if custom_added:
+            self.graph_stats["custom_edges"] = custom_added
+            self.graph_stats["main_nodes"] = len(self.graph.nodes)
+            self.graph_stats["main_edges"] = len(self.graph.edges)
 
         print(
             f"[Route Optimizer] Loaded '{osm_file}': "
@@ -409,12 +546,13 @@ class RouteOptimizer:
         return float(self.campus_poly_proj.distance(pt))
 
     def format_outside_geofence_message(self, lat, lon):
-        """Return 'You are about X metres outside Siddaganga Mutt.' using projected distance."""
+        """Return 'You are about X metres outside <campus>.' using projected distance."""
+        cname = getattr(self, "campus_display_name", None) or "Siddaganga Mutt"
         dist_m = self.distance_outside_campus_m(lat, lon)
         if dist_m is None:
-            return "Navigation is only available inside Siddaganga Mutt."
+            return f"Navigation is only available inside {cname}."
         dist_rounded = max(1, int(round(dist_m)))
-        return f"You are about {dist_rounded} metres outside Siddaganga Mutt."
+        return f"You are about {dist_rounded} metres outside {cname}."
 
     def _prune_recent_valid_fixes(self, now_epoch, max_acc=None):
         """Keep only valid fixes observed within the last RECENT_GOOD_FIX_WINDOW_SEC."""
@@ -556,7 +694,8 @@ class RouteOptimizer:
             if self.outside_streak >= GEOFENCE_STOP_CONSECUTIVE_FIXES:
                 self.nav_active = False
                 self.outside_streak = 0
-                return "You have left Siddaganga Mutt. Navigation stopped."
+                cname = getattr(self, "campus_display_name", None) or "Siddaganga Mutt"
+                return f"You have left {cname}. Navigation stopped."
         else:
             self.outside_streak = 0
 

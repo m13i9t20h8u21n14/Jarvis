@@ -31,7 +31,7 @@ def test_nav_vocabulary_covers_all_destinations_and_step_ranges():
     assert len(destinations) == 14
     vocab = set(assistant.build_nav_vocabulary("destinations.json"))
 
-    expected_steps = list(range(1, 31)) + list(range(40, 501, 10))
+    expected_steps = list(range(1, 31)) + list(range(40, 501, 10)) + list(range(600, 5001, 100))
     assert list(assistant.NAV_STEP_VALUES) == expected_steps
 
     # Static and turn phrases for every N in 1-30 and 40-500 by tens
@@ -102,7 +102,8 @@ def test_quantize_nav_steps():
     assert assistant.quantize_nav_steps(36) == 40
     assert assistant.quantize_nav_steps(243) == 240
     assert assistant.quantize_nav_steps(496) == 500
-    assert assistant.quantize_nav_steps(720) == 500
+    assert assistant.quantize_nav_steps(720) == 700
+    assert assistant.quantize_nav_steps(1260) == 1300
 
 
 def test_decompose_tts_fragments_composes_from_cached_pieces(tmp_path):

@@ -47,6 +47,7 @@ DEFAULT_MODES = {
 }
 
 DEFAULT_CONFIG = {
+    "active_campus": "siddaganga_mutt",
     "current_mode": "outdoor",
     "nav_only": True,
     "debug_depth": False,
@@ -351,4 +352,79 @@ def get_porcupine_sensitivity(config_data=None, path=None):
         config_data = load_config(path)
     val = float(config_data.get("porcupine_sensitivity", DEFAULT_CONFIG["porcupine_sensitivity"]))
     return max(0.0, min(1.0, val))
+
+
+CAMPUSES = {
+    "siddaganga_mutt": {
+        "key": "siddaganga_mutt",
+        "display_name": "Siddaganga Mutt",
+        "osm_file": "siddaganga.osm",
+        "destinations_file": "destinations.json",
+        "graph_file": "campus_graph.json",
+    },
+    "college": {
+        "key": "college",
+        "display_name": "Siddaganga Institute of Technology",
+        "osm_file": "college.osm",
+        "destinations_file": "college_destinations.json",
+        "graph_file": "college_graph.json",
+    },
+}
+
+_CAMPUS_ALIASES = {
+    "siddaganga_mutt": "siddaganga_mutt",
+    "siddaganga mutt": "siddaganga_mutt",
+    "mutt": "siddaganga_mutt",
+    "siddaganga": "siddaganga_mutt",
+    "college": "college",
+    "sit": "college",
+    "sit college": "college",
+    "siddaganga institute of technology": "college",
+}
+
+
+def resolve_campus_name(raw_name):
+    """Resolve user/CLI campus name to canonical key ('siddaganga_mutt' or 'college')."""
+    norm = " ".join(str(raw_name or "").strip().lower().replace("-", "_").split())
+    if not norm:
+        return "siddaganga_mutt"
+    if norm in _CAMPUS_ALIASES:
+        return _CAMPUS_ALIASES[norm]
+    norm_spaces = norm.replace("_", " ")
+    if norm_spaces in _CAMPUS_ALIASES:
+        return _CAMPUS_ALIASES[norm_spaces]
+    raise ValueError(f"Unknown campus '{raw_name}'. Valid choices: siddaganga_mutt, college.")
+
+
+def get_active_campus(config_data=None, path=None):
+    """Return canonical active campus key from config (default 'siddaganga_mutt')."""
+    if config_data is None:
+        config_data = load_config(path)
+    return resolve_campus_name(config_data.get("active_campus", "siddaganga_mutt"))
+
+
+def set_active_campus(campus, path=None):
+    """Validate and persist active_campus to config.json."""
+    key = resolve_campus_name(campus)
+    cfg = load_config(path)
+    cfg["active_campus"] = key
+    save_config(cfg, path)
+    return cfg
+
+
+def get_campus_files(campus=None, config_data=None, base_dir=None, path=None):
+    """Return resolved OSM, destinations JSON, and graph JSON paths + display_name for campus."""
+    key = resolve_campus_name(campus) if campus is not None else get_active_campus(config_data=config_data, path=path)
+    spec = CAMPUSES[key]
+    root = os.path.abspath(base_dir) if base_dir else os.path.dirname(os.path.abspath(__file__))
+    return {
+        "key": spec["key"],
+        "display_name": spec["display_name"],
+        "osm_file": os.path.join(root, spec["osm_file"]),
+        "destinations_file": os.path.join(root, spec["destinations_file"]),
+        "graph_file": os.path.join(root, spec["graph_file"]),
+        "osm_rel": spec["osm_file"],
+        "destinations_rel": spec["destinations_file"],
+        "graph_rel": spec["graph_file"],
+    }
 

@@ -1,0 +1,199 @@
+{
+  "destinations": [
+    {
+      "osm_name": "Glolden Jublie Building",
+      "spoken_name": "Golden Jubilee Building",
+      "type": "building",
+      "aliases": [
+        "golden jubilee building",
+        "golden jubilee",
+        "jubilee building",
+        "glolden jublie building"
+      ]
+    },
+    {
+      "osm_name": "Bio Technology Block",
+      "spoken_name": "Bio Technology Block",
+      "type": "building",
+      "aliases": [
+        "bio technology block",
+        "biotech block",
+        "biotech",
+        "bio technology"
+      ]
+    },
+    {
+      "osm_name": "Administration Block",
+      "spoken_name": "Administration Block",
+      "type": "building",
+      "aliases": [
+        "administration block",
+        "admin block",
+        "administration",
+        "principal office",
+        "office"
+      ]
+    },
+    {
+      "osm_name": "Computer Science Building",
+      "spoken_name": "Computer Science Building",
+      "type": "building",
+      "aliases": [
+        "computer science building",
+        "computer science",
+        "cs block",
+        "cs building"
+      ]
+    },
+    {
+      "osm_name": "Birla Auditorium",
+      "spoken_name": "Birla Auditorium",
+      "type": "building",
+      "aliases": [
+        "birla auditorium",
+        "auditorium",
+        "seminar hall"
+      ]
+    },
+    {
+      "osm_name": "KC Library",
+      "spoken_name": "KC Library",
+      "type": "building",
+      "aliases": [
+        "kc library",
+        "library",
+        "college library",
+        "central library"
+      ]
+    },
+    {
+      "osm_name": "Chemistry Block",
+      "spoken_name": "Chemistry Block",
+      "type": "building",
+      "aliases": [
+        "chemistry block",
+        "chemistry"
+      ]
+    },
+    {
+      "osm_name": "Media Centre",
+      "spoken_name": "Media Centre",
+      "type": "building",
+      "aliases": [
+        "media centre",
+        "media center",
+        "media"
+      ]
+    },
+    {
+      "osm_name": "Civil Block",
+      "spoken_name": "Civil Block",
+      "type": "building",
+      "aliases": [
+        "civil block",
+        "civil"
+      ]
+    },
+    {
+      "osm_name": "Dept. Of Electronics & Communication",
+      "spoken_name": "Electronics Block",
+      "type": "building",
+      "aliases": [
+        "electronics block",
+        "electronics and communication",
+        "ec block",
+        "ece block",
+        "dept of electronics and communication"
+      ]
+    },
+    {
+      "osm_name": "Aminities",
+      "spoken_name": "Amenities Block",
+      "type": "building",
+      "aliases": [
+        "amenities block",
+        "amenities",
+        "aminities",
+        "student amenities"
+      ]
+    },
+    {
+      "osm_name": "Bio Centre",
+      "spoken_name": "Bio Centre",
+      "type": "building",
+      "aliases": [
+        "bio centre",
+        "bio center"
+      ]
+    },
+    {
+      "osm_name": "Electrical Block",
+      "spoken_name": "Electrical Block",
+      "type": "building",
+      "aliases": [
+        "electrical block",
+        "electrical"
+      ]
+    },
+    {
+      "osm_name": "Workshop",
+      "spoken_name": "Workshop",
+      "type": "building",
+      "aliases": [
+        "workshop",
+        "mechanical workshop"
+      ]
+    },
+    {
+      "osm_name": "Bio Plant",
+      "spoken_name": "Bio Plant",
+      "type": "building",
+      "aliases": [
+        "bio plant"
+      ]
+    },
+    {
+      "osm_name": "SIT College Canteen",
+      "spoken_name": "College Canteen",
+      "type": "building",
+      "aliases": [
+        "college canteen",
+        "sit college canteen",
+        "canteen",
+        "food court"
+      ]
+    },
+    {
+      "osm_name": "Sri Shivakumara Swamiji Stadium",
+      "spoken_name": "Stadium",
+      "type": "landmark",
+      "aliases": [
+        "stadium",
+        "college stadium",
+        "sports ground",
+        "sri shivakumara swamiji stadium"
+      ]
+    },
+    {
+      "osm_name": "Health Centre",
+      "spoken_name": "Health Centre",
+      "type": "landmark",
+      "aliases": [
+        "health centre",
+        "health center",
+        "clinic"
+      ]
+    },
+    {
+      "osm_name": "Main Gate",
+      "spoken_name": "Main Gate",
+      "type": "landmark",
+      "aliases": [
+        "main gate",
+        "college gate",
+        "gate",
+        "entrance gate"
+      ]
+    }
+  ]
+}

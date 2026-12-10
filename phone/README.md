@@ -100,3 +100,51 @@ python tools/virtual_walk.py --start "Dining Hall" --noise-m 3
   - `Q` or `Esc` — quit.
 - **Commands:** type in the terminal (`take me to library`, `where am i`, `how far`, `yes`, `no`, `stop navigation`, `list places`, `quit`) **or** speak `"Jarvis"` + command over your mic/headset (`--no-mic` disables mic input).
 - **No-camera mode for full `assistant.py`:** `python assistant.py --no-camera` runs real voice + GPS navigation without camera/YOLO/depth models.
+
+---
+
+## College Campus Cheat Sheet (`--campus college`)
+
+Launch Jarvis or the virtual walk tester on **Siddaganga Institute of Technology** (`college.osm` / `college_destinations.json` / `college_graph.json`):
+
+```powershell
+python assistant.py --campus college --nav-only
+python tools/virtual_walk.py --campus college
+```
+
+Say **`"Jarvis"`** (wait for the beep), then use `"take me to <place>"`, `"go to <place>"`, or `"navigate to <place>"` (plus `"where am i"`, `"how far"`, `"repeat"`, `"stop navigation"`, `"list places"`):
+
+| Destination (19) | In-Vocab Voice Phrases (Zero OOV) |
+|---|---|
+| **Golden Jubilee Building** | `take me to golden jubilee building`, `take me to jubilee building` |
+| **Bio Technology Block** | `take me to bio technology block`, `take me to biotech block` |
+| **Administration Block** | `take me to administration block`, `take me to admin block` |
+| **Computer Science Building** | `take me to computer science building`, `take me to cs block` |
+| **Birla Auditorium** | `take me to birla auditorium`, `take me to auditorium` |
+| **KC Library** | `take me to kc library`, `take me to library` |
+| **Chemistry Block** | `take me to chemistry block` |
+| **Media Centre** | `take me to media centre`, `take me to media` |
+| **Civil Block** | `take me to civil block` |
+| **Electronics Block** | `take me to electronics block`, `take me to electronics and communication` |
+| **Amenities Block** | `take me to amenities block`, `take me to amenities` |
+| **Bio Centre** | `take me to bio centre` |
+| **Electrical Block** | `take me to electrical block` |
+| **Workshop** | `take me to workshop` |
+| **Bio Plant** | `take me to bio plant` |
+| **College Canteen** | `take me to college canteen`, `take me to canteen` |
+| **Stadium** | `take me to stadium`, `take me to college stadium` |
+| **Health Centre** | `take me to health centre`, `take me to clinic` |
+| **Main Gate** | `take me to main gate`, `take me to college gate` |
+
+### Adding Missing Entrances & Walking Paths on Campus
+
+- **Mark a building entrance (averages 10 s of GPS fixes under 15 m):**
+  ```powershell
+  python tools/mark_place.py "KC Library" "library, college library" --campus college
+  python tools/mark_place.py list --campus college
+  python tools/mark_place.py remove "Custom Place" --campus college
+  ```
+- **Record a missing footpath while walking and stitch it onto `college_graph.json`:**
+  ```powershell
+  python tools/record_path.py --campus college --name "Library Shortcut"
+  ```

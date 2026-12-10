@@ -40,6 +40,8 @@ models/vosk/
 *.json
 !config.json
 !destinations.json
+!college_destinations.json
+!college_graph.json
 
 # Databases
 hazards.db

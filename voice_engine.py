@@ -142,10 +142,10 @@ def is_whisper_hallucination(text):
     return False
 
 
-def build_nav_command_grammar(destinations_path="destinations.json"):
+def build_nav_command_grammar(destinations_path="destinations.json", campus_name="Siddaganga Mutt"):
     """
-    Build (command_grammar_list, whisper_initial_prompt) from destinations.json for
-    Vosk fixed-grammar command recognition + campus-biased Whisper fallback.
+    Build (command_grammar_list, whisper_initial_prompt) from destinations JSON for
+    Vosk fixed-grammar command recognition + campus-biased Whisper prompt.
     """
     base_cmds = [
         "where am i",
@@ -205,9 +205,10 @@ def build_nav_command_grammar(destinations_path="destinations.json"):
     if "[unk]" not in seen:
         deduped.append("[unk]")
 
-    prompt_places = ", ".join(prompt_names) if prompt_names else "Main Gate, Dining Hall, Kalyani"
+    prompt_places = ", ".join(prompt_names) if prompt_names else "Main Gate, Library"
+    c_name = str(campus_name or "Siddaganga Mutt").strip()
     initial_prompt = (
-        f"Siddaganga Mutt campus navigation commands: "
+        f"{c_name} campus navigation commands: "
         f"take me to {prompt_places}; where am I, how far, repeat, stop navigation, list places."
     )
     return deduped, initial_prompt
@@ -1135,12 +1136,12 @@ class VoiceEngine:
             }
             return self.last_transcript_info
 
-        # In nav_only mode, only fall back to Whisper when Vosk heard nothing at all.
-        if self.nav_only and rec is not None and self._vosk_heard_something:
+        # In nav_only mode, never fall back to Whisper for commands (Vosk grammar only).
+        if self.nav_only:
             self.last_transcript_info = {
                 "text": "",
                 "confidence": avg_conf,
-                "source": "vosk_rejected",
+                "source": "vosk_rejected" if self._vosk_heard_something else "vosk_empty",
                 "words": word_items,
             }
             return self.last_transcript_info

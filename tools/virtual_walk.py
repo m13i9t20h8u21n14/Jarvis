@@ -38,6 +38,7 @@ import numpy as np
 import assistant
 from compass_heading import HeadingProvider, sensors_url_from_camera_url
 from config_manager import (
+    get_campus_files,
     get_nav_only,
     get_nav_tuning,
     get_picovoice_key,
@@ -799,6 +800,7 @@ class VirtualWalkRunner:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Interactive desk virtual walk tester for Jarvis navigation.")
     parser.add_argument("--start", type=str, default="Main Gate", help="Start landmark/place name or 'lat,lon' (default: Main Gate)")
+    parser.add_argument("--campus", type=str, default=None, help="Active campus: 'siddaganga_mutt' (default) or 'college'")
     parser.add_argument("--heading", choices=("keyboard", "phone"), default="keyboard", help="Heading source: 'keyboard' (arrows) or 'phone' (IP Webcam /sensors.json)")
     parser.add_argument("--init-heading", type=float, default=90.0, help="Initial compass heading in degrees (keyboard mode, default: 90)")
     parser.add_argument("--noise-m", type=float, default=0.0, help="Simulated GPS jitter in meters (default: 0)")
@@ -817,14 +819,22 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     config = load_config()
+    campus_files = get_campus_files(campus=getattr(args, "campus", None), config_data=config)
     nav_tuning = get_nav_tuning(config)
     active_nav_only = bool(get_nav_only(config)) if args.nav_only is None else bool(args.nav_only)
     step_len = float(args.step_length) if args.step_length else float(get_step_length(config) or DEFAULT_STEP_LENGTH_M)
 
+    print(f"[VirtualWalk] Active campus: {campus_files['display_name']} ({campus_files['key']})")
     print("[VirtualWalk] Starting audio/TTS engine and cache check...")
     assistant.ensure_listening_beep_file(assistant.TTS_CACHE_DIR)
     assistant.ensure_critical_warning_beep_file(assistant.TTS_CACHE_DIR)
-    assistant.pregenerate_tts_cache(assistant.build_alert_vocabulary(config))
+    assistant.pregenerate_tts_cache(
+        assistant.build_alert_vocabulary(
+            config,
+            destinations_path=campus_files["destinations_file"],
+            graph_path=campus_files["graph_file"],
+        )
+    )
 
     assistant.quit_flag = False
     tts_thread = threading.Thread(target=assistant.tts_loop, daemon=True)
@@ -841,19 +851,27 @@ def main(argv=None):
     hazard_db = HazardDatabase()
     ro = RouteOptimizer(
         hazard_db,
-        osm_file="siddaganga.osm",
+        osm_file=campus_files["osm_file"],
+        graph_json_file=campus_files["graph_file"],
+        campus_name=campus_files["display_name"],
         max_fix_accuracy_m=nav_tuning["gps_max_accuracy_m"],
         start_max_accuracy_m=nav_tuning["gps_start_max_accuracy_m"],
     )
     navigator = TurnByTurnNavigator(
         ro,
         step_length=step_len,
+        destinations_path=campus_files["destinations_file"],
         arrival_radius_m=nav_tuning["arrival_radius_m"],
         turn_now_distance_m=nav_tuning["turn_now_distance_m"],
         water_caution_radius_m=nav_tuning["water_caution_radius_m"],
     )
 
-    start_lat, start_lon, start_label = resolve_start_position(args.start, route_optimizer=ro)
+    start_lat, start_lon, start_label = resolve_start_position(
+        args.start,
+        route_optimizer=ro,
+        destinations_path=campus_files["destinations_file"],
+        campus_graph_path=campus_files["graph_file"],
+    )
     print(f"[VirtualWalk] Start location: {start_label} ({start_lat:.6f}, {start_lon:.6f})")
 
     heading_provider = None
@@ -883,7 +901,10 @@ def main(argv=None):
     voice_status = "Off"
     if not args.no_mic:
         try:
-            nav_grammar, nav_whisper_prompt = build_nav_command_grammar("destinations.json")
+            nav_grammar, nav_whisper_prompt = build_nav_command_grammar(
+                campus_files["destinations_file"],
+                campus_name=campus_files["display_name"],
+            )
             voice_engine = VoiceEngine(
                 wake_engine=get_wake_engine(config),
                 wake_keyword=get_wake_keyword(config),
@@ -954,7 +975,11 @@ def main(argv=None):
         heading_provider=heading_provider,
         voice_engine=voice_engine,
     )
-    renderer = MapRenderer(route_optimizer=ro)
+    renderer = MapRenderer(
+        campus_graph_path=campus_files["graph_file"],
+        destinations_path=campus_files["destinations_file"],
+        route_optimizer=ro,
+    )
 
     # Seed initial fix immediately so route requests have a live fix right away
     runner.post_current_fix(force=True)

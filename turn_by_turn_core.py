@@ -38,20 +38,21 @@ GEOFENCE_STOP_EXPAND_M = 15.0
 GEOFENCE_CLIP_BUFFER_M = 5.0
 GEOFENCE_STOP_CONSECUTIVE_FIXES = 3
 LAST_LEG_WARN_M = 60.0
-NAV_STEP_VALUES = tuple(list(range(1, 31)) + list(range(40, 501, 10)))
+NAV_STEP_VALUES = tuple(list(range(1, 31)) + list(range(40, 501, 10)) + list(range(600, 5001, 100)))
 
 
 def quantize_nav_steps(steps):
-    """Snap step count into pre-cached NAV_STEP_VALUES (1-30 exact, 40-500 by tens)."""
+    """Snap step count into pre-cached NAV_STEP_VALUES (1-30 exact, 40-500 by tens, >500 by hundreds)."""
     n = int(round(steps))
     if n <= 1:
         return 1
     if n <= 30:
         return n
-    if n >= 500:
-        return 500
-    snapped = int(round(n / 10.0) * 10)
-    return max(30, min(500, snapped))
+    if n <= 500:
+        snapped = int(round(n / 10.0) * 10)
+        return max(30, min(500, snapped))
+    snapped = ((n + 50) // 100) * 100
+    return max(500, snapped)
 
 
 def haversine_m(lat1, lon1, lat2, lon2):
@@ -516,12 +517,14 @@ def load_destinations(destinations_path="destinations.json", route_optimizer=Non
 
         lat = entry.get("lat")
         lon = entry.get("lon")
-        has_entrance = entry.get("has_entrance", False)
+        has_entrance = bool(entry.get("has_entrance", False))
+        explicit_entrance_coords = has_entrance and lat is not None and lon is not None
         is_water = entry.get("is_water", False) or (entry.get("natural") == "water") or (entry.get("type") == "water")
         if info is not None:
-            lat = info.get("lat", lat)
-            lon = info.get("lon", lon)
-            has_entrance = info.get("has_entrance", has_entrance)
+            if not explicit_entrance_coords:
+                lat = info.get("lat", lat)
+                lon = info.get("lon", lon)
+                has_entrance = bool(info.get("has_entrance", has_entrance))
             is_water = is_water or info.get("is_water", False)
         if is_water and route_optimizer is not None and lat is not None and lon is not None:
             if hasattr(route_optimizer, "_snap_to_nearest_edge"):
@@ -778,7 +781,11 @@ class TurnByTurnNavigator:
     HEADING_DRIFT_THRESHOLD_DEG = 30.0
     HEADING_DRIFT_HOLD_SEC = 3.0
     HEADING_DRIFT_COOLDOWN_SEC = 8.0
-    ORIENTATION_REPROMPT_SEC = 6.0
+    ORIENTATION_REPROMPT_SEC = 4.0
+    RECALC_COOLDOWN_SEC = 10.0
+    RECALC_WINDOW_SEC = 60.0
+    MAX_RECALCS_IN_WINDOW = 3
+    NO_PATH_MSG = "I can't find a path from here. Move to the nearest road and try again."
 
     def __init__(
         self,
@@ -845,6 +852,8 @@ class TurnByTurnNavigator:
         self.awaiting_turn_alignment = None
         self.heading_drift_since = None
         self.last_drift_cue_time = -999.0
+        self.last_recalc_time = -999.0
+        self.recalc_timestamps = []
 
     @staticmethod
     def _extract_fix(loc):
@@ -1016,6 +1025,8 @@ class TurnByTurnNavigator:
         self.stationary_repeated = False
         self.pending_repeat_after_hazard = False
         self._last_fix_key = (fix.get("received_at"), fix.get("phone_time"))
+        self.last_recalc_time = -999.0
+        self.recalc_timestamps = []
 
         total_m = self.total_road_m + float(self.route_details["last_leg_m"])
         total_steps = quantize_nav_steps(max(1, int(round(total_m / self.step_length))))
@@ -1075,6 +1086,8 @@ class TurnByTurnNavigator:
         self.pending_start_walk_msg = None
         self.awaiting_turn_alignment = None
         self.heading_drift_since = None
+        self.last_recalc_time = -999.0
+        self.recalc_timestamps = []
 
     def _begin_route_or_confirm(self, match, loc, now, heard_text, voice_confidence, is_exact, heading=None):
         """
@@ -1386,21 +1399,40 @@ class TurnByTurnNavigator:
         if hazard_active:
             return []
 
-        # 5. Route projection & off-route check (> 15 m for 3 consecutive fixes)
+        # 5. Route projection & off-route check (> 15 m for 3 consecutive fixes, max once per 10 s, stop after 3 in 60 s)
         cross_track_m, progress_m = self.route_line_proj.project(lat, lon)
 
         if is_new_fix:
             if cross_track_m > self.OFF_ROUTE_DIST_M:
-                self.off_route_streak += 1
-                if self.off_route_streak >= self.OFF_ROUTE_CONSECUTIVE:
-                    self.off_route_streak = 0
-                    self._plan_route(lat, lon, self.current_dest)
-                    recalc_msg = "Recalculating."
-                    self.last_nav_speak_time = now_ts
-                    self.logger.log("recalculating", recalc_msg, loc=loc)
-                    if self.pending_repeat_after_hazard:
-                        self.pending_repeat_after_hazard = False
-                    return [("recalculating", recalc_msg, True)]
+                if (now_ts - self.last_recalc_time) >= self.RECALC_COOLDOWN_SEC:
+                    self.off_route_streak += 1
+                    if self.off_route_streak >= self.OFF_ROUTE_CONSECUTIVE:
+                        self.off_route_streak = 0
+                        self.recalc_timestamps = [
+                            t for t in self.recalc_timestamps if (now_ts - t) <= self.RECALC_WINDOW_SEC
+                        ]
+                        if len(self.recalc_timestamps) >= self.MAX_RECALCS_IN_WINDOW:
+                            self.logger.log("instruction", self.NO_PATH_MSG, loc=loc)
+                            self.stop()
+                            return [("instruction", self.NO_PATH_MSG, False)]
+                        planned = self._plan_route(lat, lon, self.current_dest)
+                        self.last_recalc_time = now_ts
+                        self.recalc_timestamps.append(now_ts)
+                        if not planned:
+                            self.logger.log("instruction", self.NO_PATH_MSG, loc=loc)
+                            self.stop()
+                            return [("instruction", self.NO_PATH_MSG, False)]
+                        self.awaiting_start_orientation = False
+                        self.pending_start_walk_msg = None
+                        self.anchor_pos = (lat, lon)
+                        self.anchor_time = now_ts
+                        self.stationary_repeated = False
+                        recalc_msg = "Recalculating."
+                        self.last_nav_speak_time = now_ts
+                        self.logger.log("recalculating", recalc_msg, loc=loc)
+                        if self.pending_repeat_after_hazard:
+                            self.pending_repeat_after_hazard = False
+                        return [("recalculating", recalc_msg, True)]
             else:
                 self.off_route_streak = 0
 
@@ -1430,12 +1462,12 @@ class TurnByTurnNavigator:
                     and (now_ts - self.last_orientation_prompt_time) >= self.ORIENTATION_REPROMPT_SEC
                     and (now_ts - self.last_nav_speak_time) >= self.MIN_NAV_SPEECH_INTERVAL_SEC
                 ):
-                    orient_msg = self._orientation_cue_for_diff(diff)
+                    keep_msg = "Keep turning right." if diff > 0 else "Keep turning left."
                     self.last_orientation_prompt_time = now_ts
                     self.last_nav_speak_time = now_ts
-                    self.last_instruction = orient_msg
-                    self.logger.log("instruction", orient_msg, loc=loc)
-                    return [("instruction", orient_msg, True)]
+                    self.last_instruction = keep_msg
+                    self.logger.log("instruction", keep_msg, loc=loc)
+                    return [("instruction", keep_msg, True)]
                 return []
             else:
                 return []
