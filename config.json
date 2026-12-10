@@ -10,7 +10,7 @@
   "gps_max_accuracy_m": 25.0,
   "gps_start_max_accuracy_m": 30.0,
   "dataset_root": "../jarvis_datasets",
-  "camera_url": "http://172.19.85.239:8080/video",
+  "camera_url": "http://192.0.0.4:8080/video",
   "show_window": true,
   "microphone": "auto",
   "wake_engine": "vosk",

@@ -610,7 +610,7 @@ def test_pending_route_starts_on_first_good_fix_and_times_out():
             good_start[0]["accuracy"] = 28.0  # <= 30 m start limit (even though > 25 m turn limit)
             evs = nav.update(good_start, now=115.0)
             assert nav.active and nav.pending_route is None
-            assert len(evs) == 1 and evs[0][0] == "start" and evs[0][1].startswith("Dining Hall.")
+            assert len(evs) >= 1 and all(et == "start" for et, _, _ in evs) and evs[0][1].startswith("Dining Hall.")
             nav.stop()
 
             # Case B: 60 s timeout with no valid fix
@@ -655,6 +655,78 @@ def test_geofence_distance_message_and_accuracy_limits():
         fix_28m[0]["accuracy"] = 28.0
         assert ro.validate_gps_fix(fix_28m, for_start=True)[0] is True
         assert ro.validate_gps_fix(fix_28m, for_start=False)[0] is False
+    finally:
+        nav.stop()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_quantized_start_no_stationary_restart_and_clock_orientation():
+    """
+    Verify:
+      1a. Nearly stationary GPS wander at start NEVER repeats 'Starting.' 5 times; only live cue repeats once.
+      1b. Step counts in start/walk text match quantized NAV_STEP_VALUES (e.g. 245 -> 240).
+      3. Start orientation prompts Turn left/right/around, beeps within +-20 deg, then 'Walk straight, N steps...'.
+      4. Clock-face pre-turn + turn align beep + 'Bear left.'/'Bear right.' after 3s >30deg drift + clock 'where am i'/'how far'.
+    """
+    from turn_by_turn_core import quantize_nav_steps
+
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    tmp_dir = tempfile.mkdtemp(prefix="nav_orient_clock_")
+    try:
+        nav = TurnByTurnNavigator(
+            ro,
+            step_length=0.75,
+            destinations_path=str(PROJECT_ROOT / "destinations.json"),
+            log_path=os.path.join(tmp_dir, "nav_log.csv"),
+            unmatched_log_path=os.path.join(tmp_dir, "unmatched.csv"),
+        )
+        mg_lat, mg_lon = ro.main_gate
+        first_details = ro.calculate_route_details(mg_lat, mg_lon, "DINING HALL", step_length=0.75, spoken_name="Dining Hall")
+        seg0_brg = first_details["segments"][0]["entry_bearing"]
+
+        # Start facing 180 deg opposite first segment
+        opp_hdg = (seg0_brg + 180.0) % 360.0
+        start_loc = make_fix(mg_lat, mg_lon, t_sec=0, speed=0.0, bearing=opp_hdg)
+        handled, msgs = nav.handle_command("take me to dining hall", loc=start_loc, now=0.0, heading=opp_hdg)
+        assert handled and nav.active
+        assert msgs[0].endswith("Starting.")
+        assert msgs[1] == "Turn around."
+        # Step count in start message must already be quantized
+        num_in_start = int(msgs[0].split(". ")[1].split()[0])
+        assert num_in_start == quantize_nav_steps(num_in_start)
+
+        # Stationary with 2.5m GPS wander for 90s -> "Starting." must NEVER repeat!
+        spoken_stationary = list(msgs)
+        for sec in range(1, 90):
+            dn = 2.5 if (sec % 2 == 0) else -2.5
+            w_lat, w_lon = offset_lat_lon(mg_lat, mg_lon, north_m=dn, east_m=0.0)
+            evs = nav.update(make_fix(w_lat, w_lon, sec, speed=0.0, bearing=opp_hdg), now=float(sec), heading=opp_hdg)
+            spoken_stationary.extend(txt for _et, txt, _an in evs if txt)
+        assert sum(1 for t in spoken_stationary if "Starting." in t) == 1
+
+        # Turn to face seg0_brg within +-20 deg -> align_beep + "Walk straight, N steps..."
+        aligned_evs = nav.update(make_fix(mg_lat, mg_lon, 91, speed=0.0, bearing=seg0_brg), now=91.0, heading=(seg0_brg + 10.0) % 360.0)
+        assert any(et == "align_beep" for et, _, _ in aligned_evs)
+        assert any(txt.startswith("Walk straight,") for _, txt, _ in aligned_evs)
+
+        # Drift > 30 deg right for 3 s mid-segment -> "Bear left."
+        p0_lat, p0_lon = first_details["polyline_coords"][0]
+        p1_lat, p1_lon = first_details["polyline_coords"][min(1, len(first_details["polyline_coords"]) - 1)]
+        mid_lat = p0_lat + 0.3 * (p1_lat - p0_lat)
+        mid_lon = p0_lon + 0.3 * (p1_lon - p0_lon)
+        drifted_hdg = (seg0_brg + 45.0) % 360.0
+        nav.last_nav_speak_time = 91.0
+        for dt in (95.0, 96.5, 98.5):
+            d_evs = nav.update(make_fix(mid_lat, mid_lon, int(dt), speed=1.2, bearing=drifted_hdg), now=dt, heading=drifted_hdg)
+            if dt < 98.0:
+                assert not any("Bear " in txt for _, txt, _ in d_evs)
+        assert any(txt == "Bear left." for _, txt, _ in d_evs), d_evs
+
+        # "where am i" and "how far" report clock-face direction + quantized steps
+        h_wai, wai_msgs = nav.handle_command("where am i", loc=make_fix(mg_lat, mg_lon, 100, speed=0.0, bearing=seg0_brg), now=100.0, heading=seg0_brg)
+        assert h_wai and "o'clock" in wai_msgs[0] and "steps from" in wai_msgs[0], wai_msgs
+        h_hf, hf_msgs = nav.handle_command("how far", loc=make_fix(mg_lat, mg_lon, 101, speed=0.0, bearing=seg0_brg), now=101.0, heading=seg0_brg)
+        assert h_hf and "o'clock" in hf_msgs[0] and "Dining Hall is at" in hf_msgs[0], hf_msgs
     finally:
         nav.stop()
         shutil.rmtree(tmp_dir, ignore_errors=True)

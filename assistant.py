@@ -24,8 +24,14 @@ from voice_engine import (
     ensure_critical_warning_beep_file,
     ensure_listening_beep_file,
     play_critical_warning_beep,
+    play_listening_beep,
     resolve_wake_phrase,
 )
+from compass_heading import HeadingProvider
+try:
+    from tools.adb_gps_bridge import find_adb_path
+except ImportError:
+    find_adb_path = lambda: "adb"
 from gps_receiver import (
     GPS_FILENAME,
     ensure_gps_receiver,
@@ -39,7 +45,12 @@ from risk_scoring import RiskScoringEngine
 from hazard_database import HazardDatabase
 from route_optimizer import RouteOptimizer, compute_calibrated_step_length
 from turn_by_turn import TurnByTurnNavigator, format_road_name
-from turn_by_turn_core import DEFAULT_UNMATCHED_LOG_PATH, log_unmatched_command
+from turn_by_turn_core import (
+    DEFAULT_UNMATCHED_LOG_PATH,
+    NAV_STEP_VALUES,
+    log_unmatched_command,
+    quantize_nav_steps,
+)
 from floor_tracker import FloorTracker
 from ultralytics import YOLO
 from gtts import gTTS
@@ -432,7 +443,15 @@ class ObstacleStabilizer:
         return {"action": "none", "stabilized": None, "msg": "", "haptic_only": False, "preempt": False}
 
 
-def route_user_command(question, navigator, loc=None, calibration_active=False, nav_only=False, voice_confidence=None):
+def route_user_command(
+    question,
+    navigator,
+    loc=None,
+    calibration_active=False,
+    nav_only=False,
+    voice_confidence=None,
+    heading=None,
+):
     """
     Route a user query explicitly to calibration, turn-by-turn navigation, or Gemini.
     Only explicit navigation patterns trigger TurnByTurnNavigator; in nav_only mode,
@@ -456,9 +475,17 @@ def route_user_command(question, navigator, loc=None, calibration_active=False, 
         return "calibrate_done", None
 
     try:
-        handled_nav, nav_msgs = navigator.handle_command(question, loc=loc, voice_confidence=voice_confidence)
+        handled_nav, nav_msgs = navigator.handle_command(
+            question,
+            loc=loc,
+            voice_confidence=voice_confidence,
+            heading=heading,
+        )
     except TypeError:
-        handled_nav, nav_msgs = navigator.handle_command(question, loc=loc)
+        try:
+            handled_nav, nav_msgs = navigator.handle_command(question, loc=loc, voice_confidence=voice_confidence)
+        except TypeError:
+            handled_nav, nav_msgs = navigator.handle_command(question, loc=loc)
     if handled_nav:
         if nav_only and nav_msgs == ["I don't know that place."]:
             return "nav", ["I don't know that place.", "Say list places to hear them."]
@@ -569,21 +596,6 @@ def get_tts_cache_path(phrase, cache_dir=TTS_CACHE_DIR):
     slug = re.sub(r"[^a-z0-9]+", "_", norm.lower()).strip("_")[:32] or "phrase"
     return os.path.join(cache_dir, f"{slug}_{digest}.mp3")
 
-NAV_STEP_VALUES = tuple(list(range(1, 31)) + list(range(40, 501, 10)))
-
-
-def quantize_nav_steps(steps):
-    """Snap integer step count into the pre-cached NAV_STEP_VALUES set (1-30, 40-500 by tens)."""
-    n = int(round(steps))
-    if n <= 1:
-        return 1
-    if n <= 30:
-        return n
-    if n >= 500:
-        return 500
-    snapped = int(round(n / 10.0) * 10)
-    return max(30, min(500, snapped))
-
 
 def _load_spoken_destinations(destinations_path="destinations.json"):
     """Load (spoken_name, is_water) tuples from destinations.json."""
@@ -646,13 +658,20 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         "Make a U-turn now.",
         "Turn left.",
         "Turn right.",
+        "Turn around.",
+        "Bear left.",
+        "Bear right.",
         "Make a U-turn.",
+        "Walk straight.",
         "Continue straight.",
+        "to the next turn.",
+        "From you.",
         "Starting.",
         "Recalculating.",
         "Waiting for location.",
         "Waiting for GPS.",
         "GPS signal too weak. Move to open sky and try again.",
+        "Compass readings are unstable. Calibrate compass.",
         "Navigation is only available inside Siddaganga Mutt.",
         "You have left Siddaganga Mutt.",
         "You are about.",
@@ -681,9 +700,13 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         phrases.add(f"In {n} {step_word}, turn right.")
         phrases.add(f"In {n} {step_word}, make a U-turn.")
 
+    for hr in range(1, 13):
+        phrases.add(f"{hr} o'clock.")
+
     spoken_dests = _load_spoken_destinations(destinations_path)
     for building, is_water in spoken_dests:
         phrases.add(f"{building}.")
+        phrases.add(f"{building} is at.")
         phrases.add(f"to {building}.")
         phrases.add(f"Did you mean {building}? Say yes or no.")
         if is_water:
@@ -741,9 +764,34 @@ def decompose_tts_fragments(sentence, cache_dir=TTS_CACHE_DIR):
     if m:
         return [_step_fragment(int(m.group(1))), f"to {m.group(2).strip()}."]
 
-    # "In <N> steps, turn left/right/make a U-turn [onto <road>]."
+    # "Walk straight, <N> steps <target>."
     m = re.match(
-        r"^In\s+(\d+)\s+steps?,\s+(turn left|turn right|make a U-turn)(?:\s+onto\s+(.+?))?\.?$",
+        r"^Walk straight,\s+(\d+)\s+steps?\s+(to\s+.+?)\.?$",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        return ["Walk straight.", _step_fragment(int(m.group(1))), f"{m.group(2).strip()}."]
+
+    # "<building> is at <H> o'clock, <N> steps[ from you]."
+    m = re.match(
+        r"^(.+?)\s+is at\s+(\d+)\s+o'clock,\s+(\d+)\s+steps?(\s+from you)?\.?$",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        bldg = m.group(1).strip()
+        hr = max(1, min(12, int(m.group(2))))
+        raw_n = int(m.group(3))
+        step_frag = "0 steps." if raw_n == 0 else _step_fragment(raw_n)
+        parts = [f"{bldg} is at.", f"{hr} o'clock.", step_frag]
+        if m.group(4):
+            parts.append("From you.")
+        return parts
+
+    # "In <N> steps, turn left/right/make a U-turn [onto <road>][, <H> o'clock]."
+    m = re.match(
+        r"^In\s+(\d+)\s+steps?,\s+(turn left|turn right|make a U-turn)(?:\s+onto\s+(.+?))?(?:,\s*(\d+)\s+o'clock)?\.?$",
         norm,
         flags=re.IGNORECASE,
     )
@@ -755,7 +803,16 @@ def decompose_tts_fragments(sentence, cache_dir=TTS_CACHE_DIR):
             action = "make a U-turn"
         parts = [f"In {q_n} {step_word}, {action}."]
         if m.group(3):
-            parts.append(f"onto {m.group(3).strip()}.")
+            onto_part = m.group(3).strip()
+            # If clock wasn't separated by regex because of greediness, strip trailing ", H o'clock"
+            m_clk = re.match(r"^(.+?),\s*(\d+)\s+o'clock$", onto_part, flags=re.IGNORECASE)
+            if m_clk:
+                parts.append(f"onto {m_clk.group(1).strip()}.")
+                parts.append(f"{max(1, min(12, int(m_clk.group(2))))} o'clock.")
+                return parts
+            parts.append(f"onto {onto_part}.")
+        if m.group(4):
+            parts.append(f"{max(1, min(12, int(m.group(4))))} o'clock.")
         return parts
 
     # "Turn left/right/Make a U-turn onto <road> now."
@@ -1542,8 +1599,13 @@ def main():
     floor_tracker = FloorTracker()
     
     camera_url = resolve_camera_url(args, APP_CONFIG)
+    heading_provider = HeadingProvider(camera_url=camera_url, adb_path=find_adb_path())
+    heading_provider.probe_startup_source()
+    heading_provider.start()
+
     cap = connect_camera_with_retry(camera_url, width=640, height=480)
     if cap is None:
+        heading_provider.stop()
         speak("Error, sir. I am unable to access the phone camera feed at that IP address.")
         return
 
@@ -1668,6 +1730,10 @@ def main():
             is_pending_only = (not navigator.active) and (getattr(navigator, "pending_route", None) is not None)
             acc_cap = route_optimizer.start_max_accuracy_m if is_pending_only else route_optimizer.max_fix_accuracy_m
             cur_loc = get_best_recent_location(max_accuracy_m=acc_cap)
+            h_info = heading_provider.get_heading(gps_fix=cur_loc)
+            unstable_hint = heading_provider.consume_unstable_hint()
+            if unstable_hint:
+                speak(unstable_hint, allow_network=False, priority=PRIORITY_NAV)
             hazard_active = (is_speaking and current_tts_priority == PRIORITY_HAZARD) or (
                 (time.time() - last_hazard_spoken_time) < 1.5
             )
@@ -1676,9 +1742,16 @@ def main():
                 if not valid_fix and (time.time() - last_waiting_gps_warning > 10.0):
                     speak("Waiting for location.", allow_network=False, priority=PRIORITY_NAV)
                     last_waiting_gps_warning = time.time()
-            nav_events = navigator.update(cur_loc, hazard_active=hazard_active)
-            for _ev_type, nav_msg, _nav_allow_net in nav_events:
-                speak(nav_msg, allow_network=False, priority=PRIORITY_NAV)
+            nav_events = navigator.update(
+                cur_loc,
+                hazard_active=hazard_active,
+                heading=h_info.get("heading"),
+            )
+            for ev_type, nav_msg, _nav_allow_net in nav_events:
+                if ev_type == "align_beep":
+                    play_listening_beep(TTS_CACHE_DIR)
+                elif nav_msg:
+                    speak(nav_msg, allow_network=False, priority=PRIORITY_NAV)
             
         # Check if the user asked a question
         if not question_queue.empty():
@@ -1753,13 +1826,16 @@ def main():
                     continue
 
                 # --- ROUTE EXPLICIT COMMANDS (Calibration / Navigation) vs GEMINI ---
+                cur_start_loc = get_best_recent_location(max_accuracy_m=route_optimizer.start_max_accuracy_m)
+                h_start_info = heading_provider.get_heading(gps_fix=cur_start_loc)
                 route_target, route_payload = route_user_command(
                     question,
                     navigator,
-                    loc=get_best_recent_location(max_accuracy_m=route_optimizer.start_max_accuracy_m),
+                    loc=cur_start_loc,
                     calibration_active=(calibration_start_fix is not None),
                     nav_only=active_nav_only,
                     voice_confidence=voice_confidence,
+                    heading=h_start_info.get("heading"),
                 )
                 if route_target == "calibrate_start":
                     loc = get_current_location()
@@ -2365,6 +2441,7 @@ def main():
         for oid in stale_ids:
             del object_history[oid]
 
+    heading_provider.stop()
     cap.release()
     if show_window:
         cv2.destroyAllWindows()

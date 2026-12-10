@@ -89,6 +89,7 @@ def run_walk_scenario(
     -> navigator.handle_command + navigator.update().
     """
     nav.stop()
+    nav.current_heading = None
     gps_file = gps_filename or gps_receiver.GPS_FILENAME
     if os.path.exists(gps_file):
         try:
@@ -122,9 +123,10 @@ def run_walk_scenario(
             "text": msg,
             "dist_left_m": round(dist_left_m, 1),
         })
-        h, m = _check_tts_cache_fragments(msg)
-        cache_hits.extend(h)
-        cache_misses.extend(m)
+        if ev_type != "align_beep":
+            h, m = _check_tts_cache_fragments(msg)
+            cache_hits.extend(h)
+            cache_misses.extend(m)
         print(f"  [TTS t={sim_t:5.1f}s dist={dist_left_m:5.1f}m {ev_type:13s}] {msg}", flush=True)
 
     def on_pause(_idx, ev, sim_now):
@@ -156,14 +158,24 @@ def run_walk_scenario(
         now_ts = sim_epoch
 
         if not started[0]:
-            route_target, route_payload = assistant.route_user_command(dest_cmd, nav, loc=loc)
+            route_target, route_payload = assistant.route_user_command(
+                dest_cmd,
+                nav,
+                loc=loc,
+                heading=ev.get("compass_heading"),
+            )
             assert route_target == "nav", f"Expected nav routing for {dest_cmd!r}, got {route_target}"
             for msg in route_payload:
                 _emit_spoken("start", msg, ev["sim_t"], dist_left_m)
                 if not nav.active and getattr(nav, "pending_confirmation", None) is None:
                     checks["start_errors"].append(msg)
             if getattr(nav, "pending_confirmation", None) is not None:
-                route_target, confirm_payload = assistant.route_user_command("yes", nav, loc=loc)
+                route_target, confirm_payload = assistant.route_user_command(
+                    "yes",
+                    nav,
+                    loc=loc,
+                    heading=ev.get("compass_heading"),
+                )
                 assert route_target == "nav"
                 for msg in confirm_payload:
                     _emit_spoken("start", msg, ev["sim_t"], dist_left_m)
@@ -171,9 +183,9 @@ def run_walk_scenario(
                 started[0] = True
             return True
 
-        events = nav.update(loc, now=now_ts, hazard_active=False)
+        events = nav.update(loc, now=now_ts, hazard_active=False, heading=ev.get("compass_heading"))
         for ev_type, msg, _allow_net in events:
-            _emit_spoken(ev_type, msg, ev["sim_t"], dist_left_m)
+            _emit_spoken(ev_type, msg if ev_type != "align_beep" else "[ALIGN BEEP]", ev["sim_t"], dist_left_m)
             if ev["phase"] in ("buffered_burst", "usb_buffered_burst"):
                 checks["burst_cues"] += 1
             if ev["phase"] == "future_fix" and ev_type == "arrival":
@@ -191,7 +203,7 @@ def run_walk_scenario(
                     geofence_stopped_after_2_outside[0] = False
 
         if not nav.active and scenario not in ("gps_jitter", "clock_skew"):
-            if scenario in ("happy_path", "off_route", "buffered_burst", "usb_reconnect", "future_fix"):
+            if scenario in ("happy_path", "off_route", "buffered_burst", "usb_reconnect", "future_fix", "wrong_way_start", "heading_drift"):
                 return False
         return True
 
@@ -298,7 +310,7 @@ def run_all_scenarios():
         all_tts_hits.extend(h3)
         all_tts_misses.extend(m3)
         recalcs3 = sum(1 for c in cues3 if c["ev_type"] == "recalculating")
-        cue_texts3 = [c["text"] for c in cues3[1:]]
+        cue_texts3 = [c["text"] for c in cues3 if c["ev_type"] != "start"]
         ok3 = (recalcs3 == 0) and (len(cue_texts3) == 0)
         results.append(("3. gps_jitter", "PASS" if ok3 else "FAIL", f"accuracy 40-100m rejected; recalcs={recalcs3}, bogus_cues={len(cue_texts3)}"))
 
@@ -440,17 +452,53 @@ def run_all_scenarios():
             f"water_radius={tuning.get('water_caution_radius_m')}m, early@dist={early_cue['dist_left_m'] if early_cue else None}m, stop@dist={stop_cue['dist_left_m'] if stop_cue else None}m",
         ))
 
+        # 13. wrong_way_start
+        print("\n=== Scenario 13: wrong_way_start ===")
+        _det13, cues13, h13, m13, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="wrong_way_start", fast=True, seed=131, port=test_port, gps_filename=test_gps_file)
+        all_tts_hits.extend(h13)
+        all_tts_misses.extend(m13)
+        texts13 = [c["text"] for c in cues13]
+        has_turn_around = any(t == "Turn around." for t in texts13)
+        has_beep13 = any(c["ev_type"] == "align_beep" for c in cues13)
+        has_walk13 = any(t.startswith("Walk straight,") for t in texts13)
+        arrived13 = any(c["ev_type"] == "arrival" for c in cues13)
+        ok13 = has_turn_around and has_beep13 and has_walk13 and arrived13 and (not nav.active)
+        results.append(("13. wrong_way_start", "PASS" if ok13 else "FAIL", f"turn_around={has_turn_around}, beep={has_beep13}, walk_straight={has_walk13}, arrived={arrived13}"))
+
+        # 14. heading_drift
+        print("\n=== Scenario 14: heading_drift ===")
+        _det14, cues14, h14, m14, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="heading_drift", fast=True, seed=141, port=test_port, gps_filename=test_gps_file)
+        all_tts_hits.extend(h14)
+        all_tts_misses.extend(m14)
+        texts14 = [c["text"] for c in cues14]
+        has_bear = any(t in ("Bear left.", "Bear right.") for t in texts14)
+        has_clock = any("o'clock." in t for t in texts14)
+        has_beep14 = any(c["ev_type"] == "align_beep" for c in cues14)
+        arrived14 = any(c["ev_type"] == "arrival" for c in cues14)
+        ok14 = has_bear and has_clock and has_beep14 and arrived14 and (not nav.active)
+        results.append(("14. heading_drift", "PASS" if ok14 else "FAIL", f"bear={has_bear}, clock_turn={has_clock}, turn_beep={has_beep14}, arrived={arrived14}"))
+
+        # 15. stationary_start
+        print("\n=== Scenario 15: stationary_start ===")
+        _det15, cues15, h15, m15, _, _ = run_walk_scenario(ro, nav, "take me to library", "City Central Library", scenario="stationary_start", fast=True, seed=151, port=test_port, gps_filename=test_gps_file)
+        all_tts_hits.extend(h15)
+        all_tts_misses.extend(m15)
+        texts15 = [c["text"] for c in cues15]
+        starting_count = sum(1 for t in texts15 if t.endswith("Starting."))
+        ok15 = (starting_count == 1)
+        results.append(("15. stationary_start", "PASS" if ok15 else "FAIL", f"starting_count={starting_count} (expected 1), cues={texts15}"))
+
         # 7. tts_cache (aggregate across all scenarios)
         unique_misses = sorted(set(all_tts_misses))
         ok7 = (len(all_tts_hits) > 0) and (len(unique_misses) == 0)
-        # Insert 7 right after 6 so table is ordered 1..12
+        # Insert 7 right after 6 so table is ordered 1..15
         results.insert(6, (
             "7. tts_cache",
             "PASS" if ok7 else "FAIL",
             f"cache_hits={len(all_tts_hits)}, cache_misses={len(unique_misses)} ({unique_misses})",
         ))
 
-        print("\n================ DESK NAVIGATION SCENARIO REPORT (1-12) ================")
+        print("\n================ DESK NAVIGATION SCENARIO REPORT (1-15) ================")
         for name, status, reason in results:
             print(f"{name:18s} | {status:9s} | {reason}")
 

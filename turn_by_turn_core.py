@@ -30,6 +30,7 @@ NO_CONFIRM_WORDS = {"no", "nope", "cancel", "wrong", "never mind", "nevermind"}
 MIN_STEP_LENGTH_M = 0.5
 MAX_STEP_LENGTH_M = 1.0
 DEFAULT_STEP_LENGTH_M = 0.75
+GPS_HEADING_MIN_SPEED_MPS = 0.7
 MAX_FIX_AGE_SEC = 10.0
 MAX_FIX_ACCURACY_M = 25.0
 GEOFENCE_START_SHRINK_M = 10.0
@@ -37,6 +38,20 @@ GEOFENCE_STOP_EXPAND_M = 15.0
 GEOFENCE_CLIP_BUFFER_M = 5.0
 GEOFENCE_STOP_CONSECUTIVE_FIXES = 3
 LAST_LEG_WARN_M = 60.0
+NAV_STEP_VALUES = tuple(list(range(1, 31)) + list(range(40, 501, 10)))
+
+
+def quantize_nav_steps(steps):
+    """Snap step count into pre-cached NAV_STEP_VALUES (1-30 exact, 40-500 by tens)."""
+    n = int(round(steps))
+    if n <= 1:
+        return 1
+    if n <= 30:
+        return n
+    if n >= 500:
+        return 500
+    snapped = int(round(n / 10.0) * 10)
+    return max(30, min(500, snapped))
 
 
 def haversine_m(lat1, lon1, lat2, lon2):
@@ -77,6 +92,19 @@ def compute_calibrated_step_length(start_lat, start_lon, end_lat, end_lon, num_s
     if MIN_STEP_LENGTH_M <= step_len <= MAX_STEP_LENGTH_M:
         return round(step_len, 4)
     return None
+
+
+def signed_angle_diff_deg(target_deg, current_deg):
+    """Shortest signed angle in (-180, 180] from current_deg to target_deg (positive = clockwise/right)."""
+    diff = (float(target_deg) - float(current_deg) + 180.0) % 360.0 - 180.0
+    return 180.0 if diff == -180.0 else diff
+
+
+def bearing_to_clock(user_heading, target_bearing):
+    """Convert relative bearing (target_bearing - user_heading) into clock hour 1..12."""
+    rel = (float(target_bearing) - float(user_heading)) % 360.0
+    hr = int(round(rel / 30.0)) % 12
+    return 12 if hr == 0 else hr
 
 
 def get_relative_direction(heading_bearing, target_bearing):
@@ -495,6 +523,12 @@ def load_destinations(destinations_path="destinations.json", route_optimizer=Non
             lon = info.get("lon", lon)
             has_entrance = info.get("has_entrance", has_entrance)
             is_water = is_water or info.get("is_water", False)
+        if is_water and route_optimizer is not None and lat is not None and lon is not None:
+            if hasattr(route_optimizer, "_snap_to_nearest_edge"):
+                snap = route_optimizer._snap_to_nearest_edge(float(lat), float(lon))
+                if snap is not None:
+                    lat = snap["lat"]
+                    lon = snap["lon"]
 
         destinations.append({
             "osm_name": osm_name,
@@ -737,9 +771,14 @@ class TurnByTurnNavigator:
     NOW_TURN_MAX_STEPS = round(TURN_NOW_DISTANCE_M / DEFAULT_STEP_LENGTH_M, 2)
     STRAIGHT_INTERVAL_STEPS = 40.0
     STATIONARY_TIMEOUT_SEC = 20.0
-    STATIONARY_MOVE_THRESHOLD_M = 2.5
+    STATIONARY_MOVE_THRESHOLD_M = 4.0
     MIN_NAV_SPEECH_INTERVAL_SEC = 4.0
     PENDING_ROUTE_TIMEOUT_SEC = 60.0
+    HEADING_ALIGN_TOLERANCE_DEG = 20.0
+    HEADING_DRIFT_THRESHOLD_DEG = 30.0
+    HEADING_DRIFT_HOLD_SEC = 3.0
+    HEADING_DRIFT_COOLDOWN_SEC = 8.0
+    ORIENTATION_REPROMPT_SEC = 6.0
 
     def __init__(
         self,
@@ -800,6 +839,12 @@ class TurnByTurnNavigator:
         self.pending_disambiguation = None
         self.pending_confirmation = None
         self.pending_route = None
+        self.awaiting_start_orientation = False
+        self.pending_start_walk_msg = None
+        self.last_orientation_prompt_time = -999.0
+        self.awaiting_turn_alignment = None
+        self.heading_drift_since = None
+        self.last_drift_cue_time = -999.0
 
     @staticmethod
     def _extract_fix(loc):
@@ -812,6 +857,53 @@ class TurnByTurnNavigator:
         if isinstance(loc, (tuple, list)) and len(loc) == 2 and isinstance(loc[0], dict):
             return loc[0], loc[1]
         return None, None
+
+    def _update_heading(self, fix=None, explicit_heading=None):
+        """Update current heading from compass (explicit or fix.compass_heading) or GPS (> 0.7 m/s)."""
+        if explicit_heading is not None:
+            self.current_heading = float(explicit_heading) % 360.0
+            return self.current_heading
+        if isinstance(fix, dict):
+            if fix.get("compass_heading") is not None:
+                self.current_heading = float(fix["compass_heading"]) % 360.0
+                return self.current_heading
+            spd = fix.get("speed")
+            brg = fix.get("bearing")
+            if spd is not None and float(spd) > GPS_HEADING_MIN_SPEED_MPS and brg is not None:
+                self.current_heading = float(brg) % 360.0
+                return self.current_heading
+        return self.current_heading
+
+    @staticmethod
+    def _orientation_cue_for_diff(diff_deg):
+        """Return 'Turn right.', 'Turn left.', or 'Turn around.' for signed angle diff_deg."""
+        if abs(diff_deg) >= 135.0:
+            return "Turn around."
+        return "Turn right." if diff_deg > 0 else "Turn left."
+
+    def _segment_bearing_at(self, progress_m):
+        """Return bearing of the local route polyline sub-segment at progress_m along the route."""
+        proj = getattr(self, "route_line_proj", None)
+        if proj is not None and len(getattr(proj, "coords", [])) >= 2 and getattr(proj, "seg_cum_m", None):
+            coords = proj.coords
+            cum_m = proj.seg_cum_m
+            for idx in range(len(coords) - 1):
+                if progress_m <= cum_m[idx + 1] + 0.5 and cum_m[idx + 1] > cum_m[idx] + 1e-3:
+                    return bearing_deg(coords[idx][0], coords[idx][1], coords[idx + 1][0], coords[idx + 1][1])
+            for idx in range(len(coords) - 2, -1, -1):
+                if cum_m[idx + 1] > cum_m[idx] + 1e-3:
+                    return bearing_deg(coords[idx][0], coords[idx][1], coords[idx + 1][0], coords[idx + 1][1])
+
+        segments = (self.route_details or {}).get("segments") or []
+        if not segments:
+            return None
+        cum = 0.0
+        for seg in segments:
+            cum += float(seg.get("length_m", 0.0))
+            if progress_m <= cum + 1.0:
+                return float(seg.get("bearing", seg.get("entry_bearing", 0.0)))
+        last_seg = segments[-1]
+        return float(last_seg.get("bearing", last_seg.get("entry_bearing", 0.0)))
 
     def _build_turn_events(self, route_details):
         segments = route_details.get("segments", [])
@@ -833,6 +925,9 @@ class TurnByTurnNavigator:
             events.append({
                 "node_idx": i + 1,
                 "dist_m": cum_dist,
+                "entry_bearing": float(b_in),
+                "target_bearing": float(b_out),
+                "clock_hour": bearing_to_clock(b_in, b_out),
                 "manoeuvre": manoeuvre,
                 "onto_name": onto_name,
                 "action": action,
@@ -872,9 +967,11 @@ class TurnByTurnNavigator:
         self.last_leg_spoken = False
         self.water_early_warn_spoken = False
         self.off_route_streak = 0
+        self.awaiting_turn_alignment = None
+        self.heading_drift_since = None
         return True
 
-    def start_route(self, dest, loc, now=None):
+    def start_route(self, dest, loc, now=None, heading=None):
         """Start campus turn-by-turn navigation to resolved destination (queues pending_route up to 60 s if no GPS)."""
         now_ts = time.time() if now is None else float(now)
         best_loc = self.ro.select_best_recent_fix(loc, for_start=True) if hasattr(self.ro, "select_best_recent_fix") else loc
@@ -904,8 +1001,7 @@ class TurnByTurnNavigator:
             self.logger.log("instruction", msg, loc=best_loc)
             return False, [msg]
 
-        if fix.get("speed") is not None and float(fix["speed"]) > 0.5 and fix.get("bearing") is not None:
-            self.current_heading = float(fix["bearing"]) % 360.0
+        self._update_heading(fix=fix, explicit_heading=heading)
 
         if not self._plan_route(lat, lon, dest):
             return False, ["I don't know that place."]
@@ -922,13 +1018,47 @@ class TurnByTurnNavigator:
         self._last_fix_key = (fix.get("received_at"), fix.get("phone_time"))
 
         total_m = self.total_road_m + float(self.route_details["last_leg_m"])
-        total_steps = max(1, int(round(total_m / self.step_length)))
-        start_msg = f"{dest['spoken_name']}. {total_steps} steps. Starting."
-        self.last_instruction = start_msg
-        self.pending_instruction = start_msg
+        total_steps = quantize_nav_steps(max(1, int(round(total_m / self.step_length))))
+        total_unit = "step" if total_steps == 1 else "steps"
+        start_msg = f"{dest['spoken_name']}. {total_steps} {total_unit}. Starting."
+
+        first_leg_m = self.turn_events[0]["dist_m"] if self.turn_events else total_m
+        first_leg_steps = quantize_nav_steps(max(1, int(round(first_leg_m / self.step_length))))
+        leg_unit = "step" if first_leg_steps == 1 else "steps"
+        walk_target = "to the next turn" if self.turn_events else f"to {dest['spoken_name']}"
+        walk_msg = f"Walk straight, {first_leg_steps} {leg_unit} {walk_target}."
+
+        segments = self.route_details.get("segments") or []
+        first_seg_brg = float(segments[0]["entry_bearing"]) if segments else None
+
+        msgs = [start_msg]
+        if self.current_heading is not None and first_seg_brg is not None:
+            diff = signed_angle_diff_deg(first_seg_brg, self.current_heading)
+            if abs(diff) <= self.HEADING_ALIGN_TOLERANCE_DEG:
+                self.awaiting_start_orientation = False
+                self.pending_start_walk_msg = None
+                self.last_instruction = walk_msg
+                self.pending_instruction = walk_msg
+                msgs.append(walk_msg)
+            else:
+                orient_msg = self._orientation_cue_for_diff(diff)
+                self.awaiting_start_orientation = True
+                self.pending_start_walk_msg = walk_msg
+                self.last_orientation_prompt_time = now_ts
+                self.last_instruction = orient_msg
+                self.pending_instruction = orient_msg
+                msgs.append(orient_msg)
+        else:
+            self.awaiting_start_orientation = False
+            self.pending_start_walk_msg = None
+            self.last_instruction = walk_msg
+            self.pending_instruction = walk_msg
+            msgs.append(walk_msg)
+
         self.last_nav_speak_time = now_ts
-        self.logger.log("instruction", start_msg, loc=best_loc)
-        return True, [start_msg]
+        for m in msgs:
+            self.logger.log("instruction", m, loc=best_loc)
+        return True, msgs
 
     def stop(self):
         self.active = False
@@ -941,8 +1071,12 @@ class TurnByTurnNavigator:
         self.pending_disambiguation = None
         self.pending_confirmation = None
         self.pending_route = None
+        self.awaiting_start_orientation = False
+        self.pending_start_walk_msg = None
+        self.awaiting_turn_alignment = None
+        self.heading_drift_since = None
 
-    def _begin_route_or_confirm(self, match, loc, now, heard_text, voice_confidence, is_exact):
+    def _begin_route_or_confirm(self, match, loc, now, heard_text, voice_confidence, is_exact, heading=None):
         """
         Enforce confirmation rules before starting a route:
           - Kalyani (is_water=True) ALWAYS asks for yes/no confirmation regardless of confidence.
@@ -961,10 +1095,10 @@ class TurnByTurnNavigator:
             msg = f"Did you mean {match['spoken_name']}? Say yes or no."
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
-        _ok, msgs = self.start_route(match, loc, now=now)
+        _ok, msgs = self.start_route(match, loc, now=now, heading=heading)
         return True, msgs
 
-    def handle_command(self, text, loc=None, now=None, voice_confidence=None):
+    def handle_command(self, text, loc=None, now=None, voice_confidence=None, heading=None):
         """
         Parse local navigation voice/text command before Gemini.
         Returns (handled: bool, spoken_messages: list[str]).
@@ -972,6 +1106,9 @@ class TurnByTurnNavigator:
         q = " ".join(str(text).lower().strip().split())
         if not q:
             return False, []
+
+        fix_hdr, _ = self._extract_fix(loc)
+        self._update_heading(fix=fix_hdr, explicit_heading=heading)
 
         # -1. Pending Yes/No confirmation ("Did you mean <place>? Say yes or no.")
         if self.pending_confirmation is not None:
@@ -988,7 +1125,7 @@ class TurnByTurnNavigator:
                     yes_no="yes",
                     log_path=self.unmatched_log_path,
                 )
-                _ok, msgs = self.start_route(dest, loc, now=now)
+                _ok, msgs = self.start_route(dest, loc, now=now, heading=heading)
                 return True, msgs
             if clean_ans in NO_CONFIRM_WORDS or re.search(r"\b(no|nope|cancel|wrong)\b", clean_ans):
                 self.pending_confirmation = None
@@ -1024,16 +1161,16 @@ class TurnByTurnNavigator:
             if status == "match" and match is not None:
                 self.logger.log("command", text, loc=loc)
                 if match.get("is_water") or (voice_confidence is not None and float(voice_confidence) < VOICE_CONFIDENCE_THRESHOLD):
-                    return self._begin_route_or_confirm(match, loc, now, text, voice_confidence, True)
-                _ok, msgs = self.start_route(match, loc, now=now)
+                    return self._begin_route_or_confirm(match, loc, now, text, voice_confidence, True, heading=heading)
+                _ok, msgs = self.start_route(match, loc, now=now, heading=heading)
                 return True, msgs
             if "first" in q:
                 self.logger.log("command", text, loc=loc)
-                _ok, msgs = self.start_route(cand_a, loc, now=now)
+                _ok, msgs = self.start_route(cand_a, loc, now=now, heading=heading)
                 return True, msgs
             if "second" in q:
                 self.logger.log("command", text, loc=loc)
-                _ok, msgs = self.start_route(cand_b, loc, now=now)
+                _ok, msgs = self.start_route(cand_b, loc, now=now, heading=heading)
                 return True, msgs
 
         # 1. Stop navigation
@@ -1044,10 +1181,17 @@ class TurnByTurnNavigator:
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
-        # 2. Repeat last instruction
+        # 2. Repeat last instruction (never repeat "Starting.")
         if re.search(r"\brepeat(\s+(that|the\s+instruction|last\s+instruction|instruction|please))?\b", q):
             self.logger.log("command", text, loc=loc)
-            msg = self.last_instruction if (self.active and self.last_instruction) else "No active navigation."
+            if self.active and self.last_instruction:
+                rep = self.last_instruction
+                if self.current_dest and not rep.startswith(self.current_dest["spoken_name"]):
+                    if self.last_straight_m == 0.0 and self.next_turn_idx == 0:
+                        rep = f"{self.current_dest['spoken_name']}. {rep}"
+                msg = rep
+            else:
+                msg = "No active navigation."
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
@@ -1059,7 +1203,7 @@ class TurnByTurnNavigator:
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
-        # 4. Where am I
+        # 4. Where am I (clock direction + quantized steps)
         if re.search(r"\bwhere\s+am\s+i\b", q):
             self.logger.log("command", text, loc=loc)
             valid, err = self.ro.validate_gps_fix(loc)
@@ -1072,13 +1216,19 @@ class TurnByTurnNavigator:
                 key=lambda d: haversine_m(lat, lon, d["lat"], d["lon"]),
             )
             dist_m = haversine_m(lat, lon, nearest["lat"], nearest["lon"])
-            steps = max(0, int(round(dist_m / self.step_length)))
+            raw_steps = int(round(dist_m / self.step_length))
+            steps = 0 if raw_steps == 0 else quantize_nav_steps(raw_steps)
             step_word = "step" if steps == 1 else "steps"
-            msg = f"You are {steps} {step_word} from {nearest['spoken_name']}."
+            if self.current_heading is not None:
+                brg = bearing_deg(lat, lon, nearest["lat"], nearest["lon"])
+                clk = bearing_to_clock(self.current_heading, brg)
+                msg = f"{nearest['spoken_name']} is at {clk} o'clock, {steps} {step_word} from you."
+            else:
+                msg = f"You are {steps} {step_word} from {nearest['spoken_name']}."
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
-        # 4b. How far (remaining steps along active route)
+        # 4b. How far (clock direction + quantized remaining steps along active route)
         if re.search(r"\bhow\s+far\b", q):
             self.logger.log("command", text, loc=loc)
             if not self.active or not self.current_dest or not self.route_details:
@@ -1086,14 +1236,23 @@ class TurnByTurnNavigator:
                 self.logger.log("instruction", msg, loc=loc)
                 return True, [msg]
             rem_total_m = self.total_road_m + float(self.route_details.get("last_leg_m", 0.0))
+            dest_lat = float(self.route_details.get("target_lat", self.current_dest["lat"]))
+            dest_lon = float(self.route_details.get("target_lon", self.current_dest["lon"]))
             valid, _err = self.ro.validate_gps_fix(loc)
+            target_brg = None
             if valid and self.route_line_proj is not None:
                 fix, _age = self._extract_fix(loc)
-                _xt, prog_m = self.route_line_proj.project(float(fix["lat"]), float(fix["lon"]))
+                f_lat, f_lon = float(fix["lat"]), float(fix["lon"])
+                _xt, prog_m = self.route_line_proj.project(f_lat, f_lon)
                 rem_total_m = max(0.0, self.total_road_m - prog_m) + float(self.route_details.get("last_leg_m", 0.0))
-            rem_steps = max(1, int(round(rem_total_m / self.step_length)))
+                target_brg = bearing_deg(f_lat, f_lon, dest_lat, dest_lon)
+            rem_steps = quantize_nav_steps(max(1, int(round(rem_total_m / self.step_length))))
             step_word = "step" if rem_steps == 1 else "steps"
-            msg = f"{rem_steps} {step_word} to {self.current_dest['spoken_name']}."
+            if self.current_heading is not None and target_brg is not None:
+                clk = bearing_to_clock(self.current_heading, target_brg)
+                msg = f"{self.current_dest['spoken_name']} is at {clk} o'clock, {rem_steps} {step_word}."
+            else:
+                msg = f"{rem_steps} {step_word} to {self.current_dest['spoken_name']}."
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
@@ -1124,7 +1283,7 @@ class TurnByTurnNavigator:
                 self.logger.log("instruction", msg, loc=loc)
                 return True, [msg]
 
-            return self._begin_route_or_confirm(match, loc, now, text, voice_confidence, meta.get("exact", False))
+            return self._begin_route_or_confirm(match, loc, now, text, voice_confidence, meta.get("exact", False), heading=heading)
 
         return False, []
 
@@ -1134,7 +1293,7 @@ class TurnByTurnNavigator:
         if self.active and (self.pending_instruction or self.last_instruction):
             self.pending_repeat_after_hazard = True
 
-    def update(self, loc, now=None, hazard_active=False):
+    def update(self, loc, now=None, hazard_active=False, heading=None):
         """
         Advance turn-by-turn navigation on incoming GPS state, or auto-start a pending route
         when the first valid GPS fix arrives (timing out after 60 s).
@@ -1158,7 +1317,7 @@ class TurnByTurnNavigator:
             if valid_start:
                 dest = pending["dest"]
                 self.pending_route = None
-                _ok, msgs = self.start_route(dest, best_loc, now=now_ts)
+                _ok, msgs = self.start_route(dest, best_loc, now=now_ts, heading=heading)
                 self.pending_route = None
                 return [("start", m, False) for m in msgs]
             return []
@@ -1189,11 +1348,8 @@ class TurnByTurnNavigator:
         is_new_fix = (fix_key == (None, None)) or (fix_key != self._last_fix_key)
         self._last_fix_key = fix_key
 
-        # 2. Heading update only when speed > 0.5 m/s
-        spd = fix.get("speed")
-        brg = fix.get("bearing")
-        if spd is not None and float(spd) > 0.5 and brg is not None:
-            self.current_heading = float(brg) % 360.0
+        # 2. Heading update (compass preferred, else GPS bearing when speed > 0.7 m/s)
+        self._update_heading(fix=fix, explicit_heading=heading)
 
         # 3. Stationary tracking (repeat current instruction once after 20s without movement)
         if self.anchor_pos is None:
@@ -1248,6 +1404,42 @@ class TurnByTurnNavigator:
             else:
                 self.off_route_streak = 0
 
+        # 5b. Start orientation check (wait until aligned within +-20 deg before starting straight cues)
+        if self.awaiting_start_orientation:
+            segments = (self.route_details or {}).get("segments") or []
+            first_seg_brg = float(segments[0]["entry_bearing"]) if segments else None
+            if progress_m > 12.0 or first_seg_brg is None:
+                self.awaiting_start_orientation = False
+                self.pending_start_walk_msg = None
+            elif self.current_heading is not None:
+                diff = signed_angle_diff_deg(first_seg_brg, self.current_heading)
+                if abs(diff) <= self.HEADING_ALIGN_TOLERANCE_DEG:
+                    self.awaiting_start_orientation = False
+                    walk_msg = self.pending_start_walk_msg or "Walk straight."
+                    self.pending_start_walk_msg = None
+                    self.anchor_pos = (lat, lon)
+                    self.anchor_time = now_ts
+                    self.stationary_repeated = False
+                    self.last_instruction = walk_msg
+                    self.pending_instruction = walk_msg
+                    self.last_nav_speak_time = now_ts
+                    self.logger.log("instruction", walk_msg, loc=loc)
+                    return [("align_beep", "", False), ("instruction", walk_msg, True)]
+                if (
+                    is_new_fix
+                    and (now_ts - self.last_orientation_prompt_time) >= self.ORIENTATION_REPROMPT_SEC
+                    and (now_ts - self.last_nav_speak_time) >= self.MIN_NAV_SPEECH_INTERVAL_SEC
+                ):
+                    orient_msg = self._orientation_cue_for_diff(diff)
+                    self.last_orientation_prompt_time = now_ts
+                    self.last_nav_speak_time = now_ts
+                    self.last_instruction = orient_msg
+                    self.logger.log("instruction", orient_msg, loc=loc)
+                    return [("instruction", orient_msg, True)]
+                return []
+            else:
+                return []
+
         # 6. Repeat pending instruction after a hazard interrupted navigation
         if self.pending_repeat_after_hazard and self.pending_instruction:
             msg = self.pending_instruction
@@ -1293,7 +1485,7 @@ class TurnByTurnNavigator:
                 )
                 leg_brg = bearing_deg(end_lat, end_lon, dest_lat, dest_lon)
                 rel_dir = get_relative_direction(heading_ref, leg_brg)
-                leg_steps = max(1, int(round(leg_m / self.step_length)))
+                leg_steps = quantize_nav_steps(max(1, int(round(leg_m / self.step_length))))
                 step_word = "step" if leg_steps == 1 else "steps"
                 leg_msg = f"{self.current_dest['spoken_name']} entrance, {leg_steps} {step_word} {rel_dir}."
 
@@ -1317,7 +1509,17 @@ class TurnByTurnNavigator:
             self.logger.log("instruction", warn_msg, loc=loc)
             return [("instruction", warn_msg, True)]
 
-        # 9. Next upcoming turn node ("In 20 steps, ..." and "Turn ... now.")
+        # 8b. Pending turn alignment check (beep once aligned within +-20 deg of post-turn street)
+        if self.awaiting_turn_alignment is not None:
+            if now_ts >= float(self.awaiting_turn_alignment["expires_at"]):
+                self.awaiting_turn_alignment = None
+            elif self.current_heading is not None:
+                t_diff = signed_angle_diff_deg(self.awaiting_turn_alignment["target_bearing"], self.current_heading)
+                if abs(t_diff) <= self.HEADING_ALIGN_TOLERANCE_DEG:
+                    self.awaiting_turn_alignment = None
+                    return [("align_beep", "", False)]
+
+        # 9. Next upcoming turn node ("In N steps, turn right, 3 o'clock." and "Turn ... now.")
         next_ev = self.turn_events[self.next_turn_idx] if self.next_turn_idx < len(self.turn_events) else None
         if next_ev is not None:
             dist_to_turn_m = next_ev["dist_m"] - progress_m
@@ -1331,7 +1533,17 @@ class TurnByTurnNavigator:
                 self.pending_instruction = msg
                 self.last_nav_speak_time = now_ts
                 self.logger.log("instruction", msg, loc=loc)
-                return [("instruction", msg, True)]
+                out_evs = [("instruction", msg, True)]
+                if self.current_heading is not None:
+                    t_diff = signed_angle_diff_deg(next_ev["target_bearing"], self.current_heading)
+                    if abs(t_diff) <= self.HEADING_ALIGN_TOLERANCE_DEG:
+                        out_evs.append(("align_beep", "", False))
+                    else:
+                        self.awaiting_turn_alignment = {
+                            "target_bearing": next_ev["target_bearing"],
+                            "expires_at": now_ts + 12.0,
+                        }
+                return out_evs
 
             if (
                 self.PRE_TURN_MIN_STEPS < steps_to_turn <= self.PRE_TURN_MAX_STEPS
@@ -1339,13 +1551,46 @@ class TurnByTurnNavigator:
                 and (now_ts - self.last_nav_speak_time) >= self.MIN_NAV_SPEECH_INTERVAL_SEC
             ):
                 next_ev["warned_20"] = True
-                display_steps = int(round(steps_to_turn))
-                msg = f"In {display_steps} steps, {next_ev['action']}."
+                display_steps = quantize_nav_steps(max(1, int(round(steps_to_turn))))
+                step_word = "step" if display_steps == 1 else "steps"
+                heading_ref = (
+                    self.current_heading
+                    if self.current_heading is not None
+                    else next_ev["entry_bearing"]
+                )
+                clock_hr = bearing_to_clock(heading_ref, next_ev["target_bearing"])
+                msg = f"In {display_steps} {step_word}, {next_ev['action']}, {clock_hr} o'clock."
                 self.last_instruction = msg
                 self.pending_instruction = msg
                 self.last_nav_speak_time = now_ts
                 self.logger.log("instruction", msg, loc=loc)
                 return [("instruction", msg, True)]
+
+        # 9b. Heading drift (> 30 deg from segment bearing for 3 s -> "Bear left." / "Bear right.")
+        if (
+            self.awaiting_turn_alignment is None
+            and self.current_heading is not None
+            and (next_ev is None or (next_ev["dist_m"] - progress_m) > 6.0)
+        ):
+            seg_brg = self._segment_bearing_at(progress_m)
+            if seg_brg is not None:
+                drift_deg = signed_angle_diff_deg(seg_brg, self.current_heading)
+                if abs(drift_deg) > self.HEADING_DRIFT_THRESHOLD_DEG:
+                    if self.heading_drift_since is None:
+                        self.heading_drift_since = now_ts
+                    elif (
+                        (now_ts - self.heading_drift_since) >= self.HEADING_DRIFT_HOLD_SEC
+                        and (now_ts - self.last_drift_cue_time) >= self.HEADING_DRIFT_COOLDOWN_SEC
+                        and (now_ts - self.last_nav_speak_time) >= self.MIN_NAV_SPEECH_INTERVAL_SEC
+                    ):
+                        bear_msg = "Bear right." if drift_deg > 0 else "Bear left."
+                        self.last_drift_cue_time = now_ts
+                        self.last_nav_speak_time = now_ts
+                        self.heading_drift_since = now_ts
+                        self.logger.log("instruction", bear_msg, loc=loc)
+                        return [("instruction", bear_msg, True)]
+                else:
+                    self.heading_drift_since = None
 
         # 10. Straight stretch periodic cue every 40 steps
         dist_since_straight = progress_m - self.last_straight_m
@@ -1357,7 +1602,7 @@ class TurnByTurnNavigator:
         ):
             self.last_straight_m = progress_m
             rem_total_m = remaining_road_m + float(self.route_details["last_leg_m"])
-            rem_steps = max(1, int(round(rem_total_m / self.step_length)))
+            rem_steps = quantize_nav_steps(max(1, int(round(rem_total_m / self.step_length))))
             step_word = "step" if rem_steps == 1 else "steps"
             msg = f"Continue straight. {rem_steps} {step_word} to {self.current_dest['spoken_name']}."
             self.last_instruction = msg
@@ -1366,13 +1611,14 @@ class TurnByTurnNavigator:
             self.logger.log("instruction", msg, loc=loc)
             return [("instruction", msg, True)]
 
-        # 11. Stationary timeout -> repeat current instruction once after 20 s
+        # 11. Stationary timeout -> repeat current active guidance once after 20 s (never repeat "Starting.")
         if (
             is_new_fix
             and self.anchor_time is not None
             and (now_ts - self.anchor_time) >= self.STATIONARY_TIMEOUT_SEC
             and not self.stationary_repeated
             and self.last_instruction
+            and not self.last_instruction.endswith("Starting.")
             and (now_ts - self.last_nav_speak_time) >= self.MIN_NAV_SPEECH_INTERVAL_SEC
         ):
             self.stationary_repeated = True

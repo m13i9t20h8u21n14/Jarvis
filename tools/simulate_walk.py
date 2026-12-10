@@ -143,7 +143,7 @@ def build_scenario_fixes(
     events = []
     sim_t = 0.0
 
-    def _add_point(t_lat, t_lon, brg, acc, spd=speed_mps, n_m=noise_m, pause_s=0.0, phase="walk", ts_offset_s=None):
+    def _add_point(t_lat, t_lon, brg, acc, spd=speed_mps, n_m=noise_m, pause_s=0.0, phase="walk", ts_offset_s=None, compass_heading=None):
         nonlocal sim_t
         if n_m > 0:
             ang = rng.uniform(0.0, 2.0 * math.pi)
@@ -159,6 +159,7 @@ def build_scenario_fixes(
             "accuracy": float(acc),
             "speed": float(spd),
             "bearing": float(brg),
+            "compass_heading": compass_heading,
             "sim_t": sim_t,
             "pause_s": float(pause_s),
             "phase": phase,
@@ -310,6 +311,38 @@ def build_scenario_fixes(
     if scenario == "clock_skew":
         for idx, (lat, lon, brg) in enumerate(base_pts[:15]):
             _add_point(lat, lon, brg, acc=accuracy_m, n_m=0.0, phase="clock_skew_behind", ts_offset_s=-30.0)
+        return details, events
+
+    if scenario == "wrong_way_start":
+        # Start stationary facing 180 deg opposite first segment for 4 fixes, then turn to match first segment and walk
+        p0_lat, p0_lon, p0_brg = base_pts[0]
+        opp_hdg = (p0_brg + 180.0) % 360.0
+        for _ in range(4):
+            _add_point(p0_lat, p0_lon, opp_hdg, acc=accuracy_m, spd=0.0, n_m=0.5, phase="wrong_way", compass_heading=opp_hdg)
+        for idx, (lat, lon, brg) in enumerate(base_pts):
+            is_end = idx == len(base_pts) - 1
+            _add_point(lat, lon, brg, acc=accuracy_m, spd=speed_mps, n_m=0.0 if is_end else noise_m, phase="aligned_walk", compass_heading=brg)
+        return details, events
+
+    if scenario == "heading_drift":
+        # Walk aligned, then drift +45 deg off segment bearing for 6 s (>30 deg for >=3 s -> "Bear right."), then realign
+        for idx, (lat, lon, brg) in enumerate(base_pts):
+            is_end = idx == len(base_pts) - 1
+            if 12 <= idx <= 18:
+                # Drifting +45 deg to the left of route -> system should tell user "Bear right."
+                comp_h = (brg - 45.0) % 360.0
+                ph = "drift_left_of_path"
+            else:
+                comp_h = brg
+                ph = "aligned_walk"
+            _add_point(lat, lon, brg, acc=accuracy_m, spd=speed_mps, n_m=0.0 if idx == 0 or is_end else noise_m, phase=ph, compass_heading=comp_h)
+        return details, events
+
+    if scenario == "stationary_start":
+        # Stand nearly stationary at start with +-3.0 m GPS wander for 90 s: must announce "Starting." ONCE only
+        p0_lat, p0_lon, p0_brg = base_pts[0]
+        for idx in range(90):
+            _add_point(p0_lat, p0_lon, p0_brg, acc=accuracy_m, spd=0.0, n_m=0.0 if idx == 0 else 3.0, phase="stationary_wander", compass_heading=p0_brg)
         return details, events
 
     raise ValueError(f"Unknown scenario '{scenario}'")

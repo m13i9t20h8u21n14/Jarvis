@@ -159,6 +159,35 @@ def test_decompose_tts_fragments_composes_from_cached_pieces(tmp_path):
     frags_out = orig_decompose("You are about 143 metres outside Siddaganga Mutt.", cache_dir=str(tmp_path))
     assert frags_out == ["You are about.", "140 metres.", "outside Siddaganga Mutt."]
 
+    # 7. Start walk, clock-face turns, bear cues, and clock-face where-am-i/how-far decompose cleanly
+    assert "Bear left." in assistant.build_nav_vocabulary("destinations.json")
+    assert "Bear right." in assistant.build_nav_vocabulary("destinations.json")
+    assert "Turn around." in assistant.build_nav_vocabulary("destinations.json")
+    assert "12 o'clock." in assistant.build_nav_vocabulary("destinations.json")
+    assert "Compass readings are unstable. Calibrate compass." in assistant.build_nav_vocabulary("destinations.json")
+
+    assert orig_decompose("Walk straight, 243 steps to the next turn.", cache_dir=str(tmp_path)) == [
+        "Walk straight.",
+        "240 steps.",
+        "to the next turn.",
+    ]
+    assert orig_decompose("In 20 steps, turn right onto Dining Hall Road, 3 o'clock.", cache_dir=str(tmp_path)) == [
+        "In 20 steps, turn right.",
+        "onto Dining Hall Road.",
+        "3 o'clock.",
+    ]
+    assert orig_decompose("City Central Library is at 2 o'clock, 183 steps from you.", cache_dir=str(tmp_path)) == [
+        "City Central Library is at.",
+        "2 o'clock.",
+        "180 steps.",
+        "From you.",
+    ]
+    assert orig_decompose("City Central Library is at 2 o'clock, 183 steps.", cache_dir=str(tmp_path)) == [
+        "City Central Library is at.",
+        "2 o'clock.",
+        "180 steps.",
+    ]
+
 
 def test_tts_loop_uses_cache_and_falls_back_to_pyttsx3_only_outside_set(tmp_path):
     cached_phrase = "Continue straight."
