@@ -203,3 +203,60 @@ def test_command_routing_six_nav_and_six_gemini(tmp_path):
     for phrase in gemini_phrases:
         target, _payload = assistant.route_user_command(phrase, nav, loc=None, calibration_active=False)
         assert target == "gemini", (phrase, target)
+
+
+def test_no_path_is_clear_flicker_and_10s_repeat_cooldown():
+    stab = assistant.ObstacleStabilizer(
+        streak_required=5,
+        urgent_steps=2,
+        risk_margin=0.20,
+        repeat_cooldown=10.0,
+        hazard_cooldown=1.5,
+        clear_delay_s=3.0,
+    )
+
+    events = []
+
+    def step(t, detected, obs_type="Large structure", steps=3, loc="right", cmd="Move left", risk=75.0):
+        res = stab.evaluate_alert(
+            detected,
+            obs_type=obs_type if detected else None,
+            steps=steps,
+            location=loc,
+            command=cmd,
+            risk_score=risk,
+            now=t,
+            safe_floor_ok=True,
+            has_bad_floor=False,
+        )
+        if res["action"] in ("hazard", "clear"):
+            events.append((t, res["action"], res["msg"]))
+        return res
+
+    # t=0.0: Initial hazard spoken
+    step(0.0, True, "Large structure", 3, "right", "Move left", 75.0)
+    # Flickers absent for 1.2s and 1.8s (< 3.0s) interleaved with detections at 3..4 steps (< 10s)
+    step(1.2, False)
+    step(2.4, False)  # only 1.2s absent -> must NOT say Path is clear
+    step(2.8, True, "Large structure", 3, "right", "Move left", 75.0)  # must NOT repeat (< 10s, not closer)
+    step(3.5, False)
+    step(5.0, False)  # only 1.5s absent -> must NOT say Path is clear
+    step(5.5, True, "Large structure", 4, "right", "Move left", 60.0)  # farther -> must NOT repeat (< 10s)
+
+    assert len(events) == 1 and events[0][2] == "Move left, large structure right, 3 steps.", events
+
+    # Getting closer (< last_spoken_distance) before 10s IS allowed after hazard_cooldown
+    step(7.2, True, "Large structure", 2, "right", "Move left", 95.0)
+    assert len(events) == 2 and "2 steps." in events[1][2], events
+
+    # Same hazard stays at 2 steps for another 8s (< 10s) -> NOT repeated
+    step(12.0, True, "Large structure", 2, "right", "Move left", 95.0)
+    assert len(events) == 2
+
+    # Disappears continuously >= 3.0s -> "Path is clear." spoken ONCE
+    step(13.0, False)
+    step(15.5, False)  # 2.5s absent -> still silent
+    assert len(events) == 2
+    step(16.1, False)  # 3.1s absent -> speaks Path is clear ONCE
+    step(20.0, False)
+    assert len(events) == 3 and events[2] == (16.1, "clear", "Path is clear."), events

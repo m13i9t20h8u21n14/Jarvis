@@ -60,7 +60,7 @@ DEFAULT_CONFIG = {
     "dataset_root": "../jarvis_datasets",
     "camera_url": "http://172.19.69.26:8080/video",
     "show_window": True,
-    "microphone": "Microphone Array",
+    "microphone": "auto",
     "wake_engine": "vosk",
     "wake_keyword": "jarvis",
     "vosk_model_dir": "models/vosk/vosk-model-small-en-us-0.15",

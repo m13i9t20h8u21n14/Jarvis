@@ -203,26 +203,40 @@ def update_object_history(object_history, obj_id, obs_type, box_area, center_x, 
 
 class ObstacleStabilizer:
     """
-    Hysteresis filter preventing spoken obstacle flip-flop when competing objects alternate.
-    Switches away from the current obstacle type only when:
-      - No active obstacle exists yet, OR time_since_last_spoken >= repeat_cooldown, OR
-      - The challenger has been top-ranked for >= streak_required consecutive frames, OR
-      - The challenger distance is <= urgent_steps, OR
-      - The challenger risk_score exceeds current risk by > risk_margin (20%).
-    Otherwise keeps the current obstacle until it disappears (detected=False) or repeat_cooldown passes.
+    Hysteresis filter preventing spoken obstacle flip-flop when competing objects alternate,
+    plus absence debounce (>= clear_delay_s before 'Path is clear.') and same-hazard
+    cooldown (no repeat within repeat_cooldown unless the obstacle gets closer).
     """
 
-    def __init__(self, streak_required=5, urgent_steps=2, risk_margin=0.20, repeat_cooldown=8.0):
+    def __init__(
+        self,
+        streak_required=5,
+        urgent_steps=2,
+        risk_margin=0.20,
+        repeat_cooldown=10.0,
+        hazard_cooldown=1.5,
+        clear_delay_s=3.0,
+    ):
         self.streak_required = int(streak_required)
         self.urgent_steps = int(urgent_steps)
         self.risk_margin = float(risk_margin)
         self.repeat_cooldown = float(repeat_cooldown)
+        self.hazard_cooldown = float(hazard_cooldown)
+        self.clear_delay_s = float(clear_delay_s)
         self.reset()
 
-    def reset(self):
+    def reset_active(self):
         self.current = None
         self.challenger_type = None
         self.challenger_streak = 0
+
+    def reset(self):
+        self.reset_active()
+        self._last_seen_time = None
+        self._absent_since = None
+        self.last_spoken_obstacle = ""
+        self.last_spoken_distance = 0
+        self.last_spoken_time = -1e9
 
     def update(
         self,
@@ -234,10 +248,17 @@ class ObstacleStabilizer:
         risk_score=0.0,
         time_since_last_spoken=0.0,
         fallback_candidate=None,
+        now=None,
     ):
+        cur_now = time.time() if now is None else float(now)
         if not detected or not obs_type:
-            self.reset()
+            if self._absent_since is None:
+                self._absent_since = cur_now
+            self.reset_active()
             return False, None
+
+        self._last_seen_time = cur_now
+        self._absent_since = None
 
         top = {
             "obs_type": obs_type,
@@ -281,6 +302,132 @@ class ObstacleStabilizer:
             return True, dict(self.current)
 
         return True, dict(self.current)
+
+    def evaluate_alert(
+        self,
+        detected,
+        obs_type=None,
+        steps=0,
+        location="ahead",
+        command="Stop",
+        risk_score=0.0,
+        fallback_candidate=None,
+        now=None,
+        safe_floor_ok=True,
+        has_bad_floor=False,
+        zero_step_silenced=False,
+        muted_while_listening=False,
+    ):
+        """
+        Decide what alert/clear action (if any) to emit on the current frame.
+        Enforces:
+          - Same hazard is NOT repeated within repeat_cooldown (10 s) unless closer.
+          - Hazard must stay continuously absent >= clear_delay_s (3 s) before 'Path is clear.'.
+          - When muted_while_listening=True, only 'Stop ...' critical alerts trigger (haptic-only).
+        """
+        cur_now = time.time() if now is None else float(now)
+        detected_out, stabilized = self.update(
+            detected,
+            obs_type=obs_type,
+            steps=steps,
+            location=location,
+            command=command,
+            risk_score=risk_score,
+            time_since_last_spoken=(cur_now - self.last_spoken_time),
+            fallback_candidate=fallback_candidate,
+            now=cur_now,
+        )
+
+        if detected_out and stabilized is not None:
+            o_type = stabilized["obs_type"]
+            o_steps = int(stabilized["steps"])
+            o_loc = stabilized["location"]
+            o_cmd = stabilized["command"]
+            elapsed = cur_now - self.last_spoken_time
+            same_hazard = (o_type == self.last_spoken_obstacle)
+            got_closer = same_hazard and (o_steps < self.last_spoken_distance)
+            is_urgent = (
+                (o_steps <= self.urgent_steps and o_type != "Path Blocked")
+                or (o_type == "stairs down" and o_steps <= 2)
+            )
+
+            should_speak = False
+            preempt = False
+            if same_hazard:
+                if got_closer and (is_urgent or elapsed >= self.hazard_cooldown):
+                    should_speak = True
+                    preempt = is_urgent
+                elif elapsed >= self.repeat_cooldown:
+                    should_speak = True
+                    preempt = is_urgent
+            else:
+                if is_urgent:
+                    should_speak = True
+                    preempt = True
+                elif elapsed >= self.hazard_cooldown:
+                    should_speak = True
+
+            if not should_speak:
+                return {"action": "none", "stabilized": stabilized, "msg": "", "haptic_only": False, "preempt": False}
+
+            if o_type == "Path Blocked":
+                msg = "Caution, surface change ahead."
+            elif o_steps == 0:
+                msg = f"{o_cmd}, {o_type.lower()} {o_loc}, very close."
+            else:
+                spoken_steps = min(o_steps, 10)
+                step_word = "step" if spoken_steps == 1 else "steps"
+                msg = f"{o_cmd}, {o_type.lower()} {o_loc}, {spoken_steps} {step_word}."
+
+            is_critical_stop = str(o_cmd or "").strip().lower().startswith("stop") or msg.lower().startswith("stop")
+            if muted_while_listening:
+                if not is_critical_stop:
+                    return {
+                        "action": "suppressed_listening",
+                        "stabilized": stabilized,
+                        "msg": msg,
+                        "haptic_only": False,
+                        "preempt": False,
+                    }
+                self.last_spoken_time = cur_now
+                self.last_spoken_obstacle = o_type
+                self.last_spoken_distance = o_steps
+                return {
+                    "action": "hazard",
+                    "stabilized": stabilized,
+                    "msg": msg,
+                    "haptic_only": True,
+                    "preempt": False,
+                }
+
+            self.last_spoken_time = cur_now
+            self.last_spoken_obstacle = o_type
+            self.last_spoken_distance = o_steps
+            return {
+                "action": "hazard",
+                "stabilized": stabilized,
+                "msg": msg,
+                "haptic_only": bool(zero_step_silenced),
+                "preempt": bool(preempt and not zero_step_silenced),
+            }
+
+        if muted_while_listening:
+            return {"action": "suppressed_listening", "stabilized": None, "msg": "", "haptic_only": False, "preempt": False}
+
+        had_active_hazard = bool(self.last_spoken_obstacle) and (self.last_spoken_obstacle != "Clear")
+        absent_duration = (cur_now - self._absent_since) if self._absent_since is not None else 0.0
+        if had_active_hazard and safe_floor_ok and (not has_bad_floor) and (absent_duration >= self.clear_delay_s):
+            self.last_spoken_obstacle = "Clear"
+            self.last_spoken_distance = 0
+            return {
+                "action": "clear",
+                "stabilized": None,
+                "msg": "Path is clear.",
+                "haptic_only": False,
+                "preempt": False,
+            }
+
+        return {"action": "none", "stabilized": None, "msg": "", "haptic_only": False, "preempt": False}
 
 
 def route_user_command(question, navigator, loc=None, calibration_active=False, nav_only=False, voice_confidence=None):
@@ -381,6 +528,22 @@ tts_queue = queue.PriorityQueue()
 _tts_seq = count()
 current_tts_priority = 99
 last_hazard_spoken_time = 0.0
+_voice_listening_lock = threading.Lock()
+_voice_listening_active = False
+_active_haptics = None
+
+
+def set_voice_listening(active):
+    """Pause non-critical speech while wake-word capture or yes/no confirmation is active."""
+    global _voice_listening_active
+    with _voice_listening_lock:
+        _voice_listening_active = bool(active)
+
+
+def is_voice_listening():
+    """Return True while command capture or yes/no confirmation is active."""
+    with _voice_listening_lock:
+        return bool(_voice_listening_active)
 
 def get_tts_cache_path(phrase, cache_dir=TTS_CACHE_DIR):
     """Return a deterministic MP3 path for a normalized phrase in cache_dir."""
@@ -873,11 +1036,26 @@ def _enqueue_tts(text, allow_network=True, priority=PRIORITY_SYSTEM, enqueued_at
     return True
 
 def speak(text, allow_network=True, priority=PRIORITY_SYSTEM):
-    print(f"\nJarvis: {text}")
     now = time.perf_counter()
     full_norm = " ".join(str(text or "").strip().split())
     if not full_norm:
         return
+
+    if is_voice_listening():
+        is_critical_stop = (
+            int(priority) == PRIORITY_HAZARD
+            and full_norm.lower().startswith("stop")
+        )
+        if is_critical_stop:
+            print(f"[Haptic-Only (Listening)]: {full_norm}")
+            if _active_haptics is not None:
+                try:
+                    _active_haptics.trigger_both()
+                except Exception:
+                    pass
+        return
+
+    print(f"\nJarvis: {full_norm}")
 
     # Play complete cached sentences (and complete hazard alerts) as ONE file without splitting
     full_cache = get_tts_cache_path(full_norm)
@@ -1185,6 +1363,7 @@ def listen_loop(voice_engine=None):
             on_empty_command=lambda: speak("I didn't catch that.", allow_network=False),
             is_tts_busy_fn=lambda: (is_speaking or not tts_queue.empty()),
             clear_tts_fn=prepare_tts_for_wake,
+            on_listening_state_change=set_voice_listening,
         )
 
     # Also start a keyboard thread as backup
@@ -1344,6 +1523,8 @@ def main():
         water_caution_radius_m=nav_tuning["water_caution_radius_m"],
     )
     haptics = HapticFeedback()
+    global _active_haptics
+    _active_haptics = haptics
     floor_tracker = FloorTracker()
     
     camera_url = resolve_camera_url(args, APP_CONFIG)
@@ -1380,6 +1561,7 @@ def main():
         on_empty_command=lambda: speak("I didn't catch that.", allow_network=False),
         is_tts_busy_fn=lambda: (is_speaking or not tts_queue.empty()),
         clear_tts_fn=prepare_tts_for_wake,
+        on_listening_state_change=set_voice_listening,
     )
 
     # Start audio listener thread
@@ -1419,7 +1601,7 @@ def main():
     
         # Alert Cooldown Constants
     HAZARD_COOLDOWN = 1.5  # Cooldown for new/different obstacles
-    REPEAT_COOLDOWN = 8.0  # Cooldown for the exact same obstacle, same distance
+    REPEAT_COOLDOWN = 10.0 # Cooldown for the exact same obstacle, unless closer
     URGENT_STEPS = 2       # Distance threshold for urgent hazards
 
     last_hazard_time = 0   # Time when the last hazard was announced
@@ -1434,6 +1616,8 @@ def main():
         urgent_steps=URGENT_STEPS,
         risk_margin=0.20,
         repeat_cooldown=REPEAT_COOLDOWN,
+        hazard_cooldown=HAZARD_COOLDOWN,
+        clear_delay_s=3.0,
     )
 
     # Advanced Navigation Feature States
@@ -1465,8 +1649,8 @@ def main():
         if not ret:
             continue
 
-        # Turn-by-turn campus navigation & pending-GPS route start (hazards always take priority)
-        if navigator.active or getattr(navigator, "pending_route", None) is not None:
+        # Turn-by-turn campus navigation & pending-GPS route start (paused during voice capture; hazards take priority)
+        if (navigator.active or getattr(navigator, "pending_route", None) is not None) and not is_voice_listening():
             is_pending_only = (not navigator.active) and (getattr(navigator, "pending_route", None) is not None)
             acc_cap = route_optimizer.start_max_accuracy_m if is_pending_only else route_optimizer.max_fix_accuracy_m
             cur_loc = get_best_recent_location(max_accuracy_m=acc_cap)
@@ -1498,6 +1682,7 @@ def main():
             question_lower = question.lower().strip()
 
             try:
+                voice_engine.set_confirmation_active(False)
                 # --- INDOOR / OUTDOOR MODE COMMANDS (Parsed locally before Gemini) ---
                 # Tolerate Whisper mis-transcriptions like "in door", "out door"
                 normalized_mode_cmd = re.sub(r"\bin\s+door\b", "indoor", question_lower)
@@ -1711,6 +1896,8 @@ def main():
 
             # --- SIDEWALK DRIFT & TURN DETECTION ---
             if obs_type == 'sidewalk':
+                if is_voice_listening():
+                    continue
                 current_time = time.time()
                 box_w = float(x2 - x1)
                 box_h = float(y2 - y1)
@@ -1960,128 +2147,90 @@ def main():
             nav_command = "Stop"
             highest_risk_score = risk_engine.calculate_risk("Path Blocked", 0, "ahead")
 
-        # Hysteresis filter: prevent Wall/Door flip-flop across frames
+        # Hysteresis filter, alert cooldown, and 'Path is clear.' 3s absence debounce
+        current_time = time.time()
         cur_type = obstacle_stabilizer.current["obs_type"] if obstacle_stabilizer.current else None
-        obstacle_detected, stabilized = obstacle_stabilizer.update(
+
+        ZERO_STEP_SILENT_TYPES = ["Wall", "Large structure", "obstacle", "bench", "door", "stairs up"]
+        is_silenced = False
+        if obstacle_detected:
+            if distance_steps == 0 and obstacle_type in ZERO_STEP_SILENT_TYPES:
+                if zero_step_obstacle_type == obstacle_type:
+                    pass
+                else:
+                    zero_step_obstacle_type = obstacle_type
+                    zero_step_start_time = current_time
+            else:
+                zero_step_obstacle_type = None
+                zero_step_start_time = None
+            is_silenced = (
+                distance_steps == 0
+                and obstacle_type in ZERO_STEP_SILENT_TYPES
+                and zero_step_start_time is not None
+                and (current_time - zero_step_start_time > 5.0)
+            )
+        else:
+            zero_step_obstacle_type = None
+            zero_step_start_time = None
+
+        has_bad_floor = bool(stair_detector and stair_detector.has_bad_floor_fit)
+        alert_res = obstacle_stabilizer.evaluate_alert(
             obstacle_detected,
             obs_type=obstacle_type if obstacle_detected else None,
             steps=distance_steps,
             location=obstacle_location,
             command=nav_command,
             risk_score=highest_risk_score,
-            time_since_last_spoken=(time.time() - last_hazard_time),
             fallback_candidate=candidates_by_type.get(cur_type) if cur_type else None,
+            now=current_time,
+            safe_floor_ok=(safe_floor_mask is not None),
+            has_bad_floor=has_bad_floor,
+            zero_step_silenced=is_silenced,
+            muted_while_listening=is_voice_listening(),
         )
-        if obstacle_detected and stabilized is not None:
+        stabilized = alert_res.get("stabilized")
+        if stabilized is not None:
+            obstacle_detected = True
             obstacle_type = stabilized["obs_type"]
             distance_steps = stabilized["steps"]
             obstacle_location = stabilized["location"]
             nav_command = stabilized["command"]
             highest_risk_score = stabilized["risk_score"]
-
-        if obstacle_detected:
-            current_time = time.time()
-
-            # Continuous 0-step timer for types in ZERO_STEP_SILENT_TYPES
-            # Note: "stairs down" is intentionally excluded so it is ALWAYS spoken!
-            ZERO_STEP_SILENT_TYPES = ["Wall", "Large structure", "obstacle", "bench", "door", "stairs up"]
-            if distance_steps == 0 and obstacle_type in ZERO_STEP_SILENT_TYPES:
-                if zero_step_obstacle_type == obstacle_type:
-                    # Same type continuing at 0 steps: keep timer running
-                    pass
-                else:
-                    # First contact at 0 steps for this type: start 5s continuous timer
-                    zero_step_obstacle_type = obstacle_type
-                    zero_step_start_time = current_time
-            else:
-                # Reset timer if obstacle disappears, moves farther away (> 0 steps), or changes type
-                zero_step_obstacle_type = None
-                zero_step_start_time = None
-
-            is_urgent_hazard = (
-                (distance_steps <= URGENT_STEPS and obstacle_type != "Path Blocked")
-                or (obstacle_type == "stairs down" and distance_steps <= 2)
-            )
-
-            # Condition 4: is_new also if obstacle moved from > URGENT_STEPS to <= URGENT_STEPS
-            is_new_obstacle = (
-                (obstacle_type != last_spoken_obstacle)
-                or (abs(distance_steps - last_spoken_distance) > 1)
-                or (not last_spoken_is_urgent and is_urgent_hazard)
-            )
-
-            should_speak = False
-
-            # Condition 3: Urgent hazards announced immediately if new, or if > 2s passed
-            if is_urgent_hazard and (is_new_obstacle or (current_time - last_hazard_time > 2.0)):
-                should_speak = True
-                clear_tts_queue() # AUDIO PRE-EMPTION
-            elif is_new_obstacle and (current_time - last_hazard_time > HAZARD_COOLDOWN):
-                should_speak = True
-            elif (not is_new_obstacle) and (current_time - last_hazard_time > REPEAT_COOLDOWN):
-                should_speak = True
-
-            if should_speak:
-                # MILITARY-STYLE CALLOUT: Continuous comma phrasing for minimal TTS pause
-                if obstacle_type == "Path Blocked":
-                    msg = "Caution, surface change ahead."
-                elif distance_steps == 0:
-                    msg = f"{nav_command}, {obstacle_type.lower()} {obstacle_location}, very close."
-                else:
-                    spoken_steps = min(int(distance_steps), 10)
-                    step_word = "step" if spoken_steps == 1 else "steps"
-                    msg = f"{nav_command}, {obstacle_type.lower()} {obstacle_location}, {spoken_steps} {step_word}."
-
-                # SILENT HAPTIC MODE:
-                # The 5-second continuous timer applies to every type in ZERO_STEP_SILENT_TYPES.
-                # Speak at first contact, go haptic-only only after 5 s at 0 steps for the same type.
-                is_silenced = (
-                    distance_steps == 0
-                    and obstacle_type in ZERO_STEP_SILENT_TYPES
-                    and zero_step_start_time is not None
-                    and (current_time - zero_step_start_time > 5.0)
-                )
-
-                if is_silenced:
-                    print(f"[Haptic-Only]: {msg}")
-                else:
-                    speak(msg, allow_network=False, priority=PRIORITY_HAZARD)
-                    last_hazard_spoken_time = time.time()
-                    navigator.on_hazard_spoken(msg, loc=get_current_location())
-                    # Log hazard only when an alert is actually spoken and severe
-                    if highest_risk_score >= 70:
-                        hazard_db.log_hazard(obstacle_type, display_score(highest_risk_score))
-
-                # Trigger Haptic Feedback (no changes to this part)
-                cmd_lower = nav_command.lower()
-                if "left" in cmd_lower:
-                    haptics.trigger_left()
-                elif "right" in cmd_lower:
-                    haptics.trigger_right()
-                elif "stop" in cmd_lower:
-                    haptics.trigger_both()
-
-                last_hazard_time = current_time
-                last_spoken_obstacle = obstacle_type
-                last_spoken_distance = distance_steps
-                last_spoken_is_urgent = is_urgent_hazard
-
         else:
-            # Reset 0-step timer when path is clear
-            zero_step_obstacle_type = None
-            zero_step_start_time = None
-            # If no obstacle is detected, ground fit is clean, and the green carpet is extending safely forward:
-            has_bad_floor = bool(stair_detector and stair_detector.has_bad_floor_fit)
-            if safe_floor_mask is not None and not has_bad_floor:
-                current_time = time.time()
-                # Speak "Path is clear." strictly once after an actual hazard clears (never on a timer)
-                had_active_hazard = bool(last_spoken_obstacle) and (last_spoken_obstacle != "Clear")
-                if had_active_hazard and (current_time - last_hazard_time >= 3.0):
-                    speak("Path is clear.", allow_network=False)
-                    last_clear_time = current_time
-                    last_spoken_obstacle = "Clear"
-                    last_spoken_distance = 0
-                    last_spoken_is_urgent = False # Clear is never urgent
+            obstacle_detected = False
+
+        if alert_res["action"] == "hazard":
+            msg = alert_res["msg"]
+            if alert_res["preempt"]:
+                clear_tts_queue()
+            if alert_res["haptic_only"]:
+                tag = "[Haptic-Only (Listening)]" if is_voice_listening() else "[Haptic-Only]"
+                print(f"{tag}: {msg}")
+            else:
+                speak(msg, allow_network=False, priority=PRIORITY_HAZARD)
+                last_hazard_spoken_time = time.time()
+                navigator.on_hazard_spoken(msg, loc=get_current_location())
+                if highest_risk_score >= 70:
+                    hazard_db.log_hazard(obstacle_type, display_score(highest_risk_score))
+
+            cmd_lower = nav_command.lower()
+            if "left" in cmd_lower:
+                haptics.trigger_left()
+            elif "right" in cmd_lower:
+                haptics.trigger_right()
+            elif "stop" in cmd_lower:
+                haptics.trigger_both()
+
+            last_hazard_time = current_time
+            last_spoken_obstacle = obstacle_stabilizer.last_spoken_obstacle
+            last_spoken_distance = obstacle_stabilizer.last_spoken_distance
+            last_spoken_is_urgent = (distance_steps <= URGENT_STEPS)
+        elif alert_res["action"] == "clear":
+            speak(alert_res["msg"], allow_network=False)
+            last_clear_time = current_time
+            last_spoken_obstacle = "Clear"
+            last_spoken_distance = 0
+            last_spoken_is_urgent = False
                 
         # Display the frame only when --show is passed
         if show_window:

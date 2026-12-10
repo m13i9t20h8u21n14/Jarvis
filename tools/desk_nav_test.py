@@ -24,7 +24,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import assistant
 from config_manager import get_nav_tuning
-from gps_receiver import GPS_FILENAME, get_current_location, start_gps_server
+import gps_receiver
+from gps_receiver import get_current_location, start_gps_server
 from route_optimizer import MAX_FIX_ACCURACY_M, MAX_FIX_AGE_SEC, RouteOptimizer
 from tools.adb_gps_bridge import check_phone_clock_skew
 from tools.simulate_walk import post_traccar_fix, run_simulation
@@ -80,16 +81,18 @@ def run_walk_scenario(
     accuracy=8.0,
     fast=True,
     port=8081,
+    gps_filename=None,
     seed=42,
 ):
     """
-    Run one simulated walk through HTTP POST -> 127.0.0.1:8081 -> latest_gps.json -> get_current_location()
+    Run one simulated walk through HTTP POST -> 127.0.0.1:8081 -> gps_filename -> get_current_location()
     -> navigator.handle_command + navigator.update().
     """
     nav.stop()
-    if os.path.exists(GPS_FILENAME):
+    gps_file = gps_filename or gps_receiver.GPS_FILENAME
+    if os.path.exists(gps_file):
         try:
-            os.remove(GPS_FILENAME)
+            os.remove(gps_file)
         except OSError:
             pass
 
@@ -126,7 +129,7 @@ def run_walk_scenario(
 
     def on_pause(_idx, ev, sim_now):
         print(f"  [Gap] Waiting {ev['pause_s']:.1f}s with no new fixes...", flush=True)
-        stale_loc = get_current_location()
+        stale_loc = get_current_location(gps_file)
         valid_stale, stale_err = ro.validate_gps_fix(stale_loc)
         checks["stale_seen"] = (not valid_stale) and (stale_err == "Waiting for location.")
         checks["stale_err"] = stale_err
@@ -143,7 +146,7 @@ def run_walk_scenario(
         elif ev["phase"] == "future_fix":
             checks["future_ignored"] = (resp_status == "ignored")
 
-        loc = get_current_location()
+        loc = get_current_location(gps_file)
         if loc is None:
             if not started[0] and ev["phase"] == "clock_skew_behind":
                 route_target, route_payload = assistant.route_user_command(dest_cmd, nav, loc=None)
@@ -210,14 +213,16 @@ def run_walk_scenario(
 
 
 def run_all_scenarios():
-    # Start clean HTTP GPS server -> writes real latest_gps.json
-    if os.path.exists(GPS_FILENAME):
+    # Use an isolated temporary GPS file so any live USB phone bridge on 8081
+    # writing latest_gps.json does not race with deterministic desk scenarios.
+    test_gps_file = os.path.join(tempfile.gettempdir(), f"desk_nav_gps_{os.getpid()}.json")
+    if os.path.exists(test_gps_file):
         try:
-            os.remove(GPS_FILENAME)
+            os.remove(test_gps_file)
         except OSError:
             pass
 
-    server = start_gps_server(port=0, filename=GPS_FILENAME, print_urls=False)
+    server = start_gps_server(port=0, filename=test_gps_file, print_urls=False)
     test_port = server.server_address[1]
     ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
     log_path = os.path.join("logs", "nav_log.csv")
@@ -245,7 +250,7 @@ def run_all_scenarios():
             ("take me to kalyani", "Kalyani"),
         ]):
             print(f"\n-- happy_path ({q_name}) --")
-            details, cues, hits, misses, _, _ = run_walk_scenario(ro, nav, cmd, q_name, scenario="happy_path", fast=True, seed=10 + idx, port=test_port)
+            details, cues, hits, misses, _, _ = run_walk_scenario(ro, nav, cmd, q_name, scenario="happy_path", fast=True, seed=10 + idx, port=test_port, gps_filename=test_gps_file)
             all_tts_hits.extend(hits)
             all_tts_misses.extend(misses)
             if idx == 1:
@@ -279,7 +284,7 @@ def run_all_scenarios():
 
         # 2. off_route
         print("\n=== Scenario 2: off_route ===")
-        _det, cues2, h2, m2, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="off_route", fast=True, seed=21, port=test_port)
+        _det, cues2, h2, m2, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="off_route", fast=True, seed=21, port=test_port, gps_filename=test_gps_file)
         all_tts_hits.extend(h2)
         all_tts_misses.extend(m2)
         recalc_count = sum(1 for c in cues2 if c["ev_type"] == "recalculating")
@@ -289,7 +294,7 @@ def run_all_scenarios():
 
         # 3. gps_jitter
         print("\n=== Scenario 3: gps_jitter ===")
-        _det, cues3, h3, m3, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="gps_jitter", noise_m=15.0, fast=True, seed=31, port=test_port)
+        _det, cues3, h3, m3, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="gps_jitter", noise_m=15.0, fast=True, seed=31, port=test_port, gps_filename=test_gps_file)
         all_tts_hits.extend(h3)
         all_tts_misses.extend(m3)
         recalcs3 = sum(1 for c in cues3 if c["ev_type"] == "recalculating")
@@ -299,7 +304,7 @@ def run_all_scenarios():
 
         # 4. geofence_exit
         print("\n=== Scenario 4: geofence_exit ===")
-        _det, cues4, h4, m4, stayed_active_under_3, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="geofence_exit", fast=True, seed=41, port=test_port)
+        _det, cues4, h4, m4, stayed_active_under_3, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="geofence_exit", fast=True, seed=41, port=test_port, gps_filename=test_gps_file)
         all_tts_hits.extend(h4)
         all_tts_misses.extend(m4)
         left_msg = any("left Siddaganga Mutt" in c["text"] for c in cues4)
@@ -308,7 +313,7 @@ def run_all_scenarios():
 
         # 5. gps_dropout
         print("\n=== Scenario 5: gps_dropout ===")
-        _det, cues5, h5, m5, _, dcheck = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="gps_dropout", fast=True, seed=51, port=test_port)
+        _det, cues5, h5, m5, _, dcheck = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="gps_dropout", fast=True, seed=51, port=test_port, gps_filename=test_gps_file)
         all_tts_hits.extend(h5)
         all_tts_misses.extend(m5)
         arrived5 = any(c["ev_type"] == "arrival" for c in cues5)
@@ -318,9 +323,9 @@ def run_all_scenarios():
         # 6. fuzzy_dest
         print("\n=== Scenario 6: fuzzy_dest ===")
         nav.stop()
-        if os.path.exists(GPS_FILENAME):
+        if os.path.exists(test_gps_file):
             try:
-                os.remove(GPS_FILENAME)
+                os.remove(test_gps_file)
             except OSError:
                 pass
         mg_lat, mg_lon = ro.main_gate
@@ -333,7 +338,7 @@ def run_all_scenarios():
             0.0,
             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         )
-        loc_mg = get_current_location()
+        loc_mg = get_current_location(test_gps_file)
         fuzzy_cases = [
             ("take me to dinning hall", "Dining Hall."),
             ("take me to samudaya bhavan", "Samudaya Bhavana."),
@@ -367,7 +372,7 @@ def run_all_scenarios():
         # 7. tts_cache (moved check later? No — also run scenarios 8-12 and include their TTS hits/misses!)
         # 8. buffered_burst
         print("\n=== Scenario 8: buffered_burst ===")
-        _det8, cues8, h8, m8, _, chk8 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="buffered_burst", fast=True, seed=81, port=test_port)
+        _det8, cues8, h8, m8, _, chk8 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="buffered_burst", fast=True, seed=81, port=test_port, gps_filename=test_gps_file)
         all_tts_hits.extend(h8)
         all_tts_misses.extend(m8)
         arrived8 = any(c["ev_type"] == "arrival" for c in cues8)
@@ -376,7 +381,7 @@ def run_all_scenarios():
 
         # 9. usb_reconnect
         print("\n=== Scenario 9: usb_reconnect ===")
-        _det9, cues9, h9, m9, _, chk9 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="usb_reconnect", fast=True, seed=91, port=test_port)
+        _det9, cues9, h9, m9, _, chk9 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="usb_reconnect", fast=True, seed=91, port=test_port, gps_filename=test_gps_file)
         all_tts_hits.extend(h9)
         all_tts_misses.extend(m9)
         arrived9 = any(c["ev_type"] == "arrival" for c in cues9)
@@ -396,7 +401,7 @@ def run_all_scenarios():
 
         # 10. future_fix
         print("\n=== Scenario 10: future_fix ===")
-        _det10, cues10, h10, m10, _, chk10 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="future_fix", fast=True, seed=101, port=test_port)
+        _det10, cues10, h10, m10, _, chk10 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="future_fix", fast=True, seed=101, port=test_port, gps_filename=test_gps_file)
         all_tts_hits.extend(h10)
         all_tts_misses.extend(m10)
         arrived10 = any(c["ev_type"] == "arrival" for c in cues10)
@@ -413,7 +418,7 @@ def run_all_scenarios():
             delta_s = check_phone_clock_skew("adb.exe", "SIM", max_skew_sec=5.0)
         skew_out = skew_buf.getvalue().strip()
         print(f"  {skew_out}")
-        _det11, cues11, h11, m11, _, chk11 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="clock_skew", fast=True, seed=111, port=test_port)
+        _det11, cues11, h11, m11, _, chk11 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="clock_skew", fast=True, seed=111, port=test_port, gps_filename=test_gps_file)
         all_tts_hits.extend(h11)
         all_tts_misses.extend(m11)
         warned_skew = (delta_s is not None and abs(delta_s) > 5.0 and "WARNING" in skew_out)
@@ -474,6 +479,11 @@ def run_all_scenarios():
         print(f"\n[Log Check] file='{log_path}' rows={len(rows)} header={rows[0]} sample_session_id={rows[1][-1] if len(rows) > 1 else 'N/A'}")
     finally:
         server.shutdown()
+        if os.path.exists(test_gps_file):
+            try:
+                os.remove(test_gps_file)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

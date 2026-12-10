@@ -474,3 +474,103 @@ def test_double_metaphone_rice_milk_and_unmatched_csv_log(tmp_path):
     assert any("ryce meel" in r[1] and r[2] == "Rice Mill" and r[4] == "no" for r in data_rows), data_rows
     assert any("completely unknown planet" in r[1] for r in data_rows), data_rows
     assert any("what time is the train" in r[1] for r in data_rows), data_rows
+
+
+def test_vosk_rejects_multi_phrase_word_salad_and_whisper_filters():
+    grammar, prompt = build_nav_command_grammar(str(PROJECT_ROOT / "destinations.json"))
+    ve = VoiceEngine(
+        wake_engine="vosk",
+        command_grammar=grammar,
+        whisper_initial_prompt=prompt,
+        nav_only=True,
+    )
+    ve.active_vosk_command_grammar = [p for p in grammar]
+
+    class StubVoskRec:
+        def __init__(self, payloads):
+            self._payloads = list(payloads)
+            self._cur = {}
+
+        def Reset(self):
+            pass
+
+        def AcceptWaveform(self, _data):
+            return True
+
+        def FinalResult(self):
+            self._cur = self._payloads.pop(0) if self._payloads else {"text": ""}
+            return json.dumps(self._cur)
+
+    # Whisper spy should NOT be called when Vosk returns rejected words or [unk] in nav_only mode
+    whisper_calls = []
+
+    class FakeSeg:
+        def __init__(self, text, no_speech_prob=0.1, avg_logprob=-0.2):
+            self.text = text
+            self.no_speech_prob = no_speech_prob
+            self.avg_logprob = avg_logprob
+
+    class SpyWhisper:
+        def __init__(self, segs):
+            self._segs = list(segs)
+
+        def transcribe(self, _audio, **_kw):
+            whisper_calls.append(True)
+            return self._segs.pop(0), None
+
+    ve.vosk_cmd_rec = StubVoskRec([
+        {"text": "ba van", "result": [{"word": "ba", "conf": 0.9}, {"word": "van", "conf": 0.9}]},
+        {"text": "have enough", "result": [{"word": "have", "conf": 0.9}, {"word": "enough", "conf": 0.9}]},
+        {"text": "at a", "result": [{"word": "at", "conf": 0.9}, {"word": "a", "conf": 0.9}]},
+        {"text": "kelly ani", "result": [{"word": "kelly", "conf": 0.9}, {"word": "ani", "conf": 0.9}]},
+        {"text": "take me to dining hall take me to main gate", "result": []},
+        {"text": "go jonah shala", "result": []},
+        {"text": "[unk]", "result": []},
+        {"text": "[unk] take me to dining hall [unk]", "result": [{"word": "dining", "conf": 0.95}, {"word": "hall", "conf": 0.95}]},
+        {"text": ""},  # Vosk heard nothing at all -> Whisper allowed
+        {"text": ""},  # Whisper no_speech_prob > 0.5 -> rejected
+        {"text": ""},  # Whisper hallucination -> rejected
+        {"text": ""},  # Valid Whisper command when Vosk heard nothing -> accepted
+    ])
+    ve.model = SpyWhisper([
+        [FakeSeg("thank you very much", no_speech_prob=0.2)],
+        [FakeSeg("take me to dining hall", no_speech_prob=0.75)],
+        [FakeSeg("see you in the next video", no_speech_prob=0.1)],
+        [FakeSeg("take me to post office", no_speech_prob=0.1)],
+    ])
+
+    audio = np.zeros(16000, dtype=np.float32)
+
+    # First 7: multi-phrase / word-salad / [unk]-only must be rejected WITHOUT touching Whisper
+    for bad_idx in range(7):
+        res = ve.transcribe_command_with_confidence(audio)
+        assert res["text"] == "", (bad_idx, res)
+        assert res["source"] == "vosk_rejected", (bad_idx, res)
+    assert len(whisper_calls) == 0
+
+    # 8th: single valid phrase after stripping [unk] -> accepted
+    res_ok = ve.transcribe_command_with_confidence(audio)
+    assert res_ok["text"] == "take me to dining hall"
+    assert res_ok["source"] == "vosk"
+    assert abs(res_ok["confidence"] - 0.95) < 1e-6
+
+    # 9th: Vosk heard nothing ("") -> Whisper runs, hallucination "thank you very much" blocked
+    res_h1 = ve.transcribe_command_with_confidence(audio)
+    assert res_h1["text"] == ""
+    assert len(whisper_calls) == 1
+
+    # 10th: no_speech_prob > 0.5 rejected
+    res_ns = ve.transcribe_command_with_confidence(audio)
+    assert res_ns["text"] == ""
+    assert len(whisper_calls) == 2
+
+    # 11th: "see you in the next video" rejected
+    res_h2 = ve.transcribe_command_with_confidence(audio)
+    assert res_h2["text"] == ""
+    assert len(whisper_calls) == 3
+
+    # 12th: valid Whisper command with low no_speech_prob succeeds
+    res_w_ok = ve.transcribe_command_with_confidence(audio)
+    assert res_w_ok["text"] == "take me to post office"
+    assert res_w_ok["source"] == "whisper"
+    assert len(whisper_calls) == 4

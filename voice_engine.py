@@ -77,10 +77,23 @@ IGNORED_SHORT_TRANSCRIPTS = {
     "cheers",
     "thanks",
     "thank you",
+    "thank you very much",
+    "thanks very much",
+    "thank you so much",
     "thank you for watching",
+    "thanks for watching",
+    "thank you for listening",
+    "thanks for listening",
+    "see you in the next video",
+    "see you next time",
+    "see you later",
     "subscribe",
+    "please subscribe",
     "like and subscribe",
+    "dont forget to subscribe",
     "bye",
+    "bye bye",
+    "goodbye",
     "okay",
     "ok",
     "yes",
@@ -88,12 +101,45 @@ IGNORED_SHORT_TRANSCRIPTS = {
     "uh",
     "um",
     "hmm",
+    "you",
+    "the",
+    "so",
+    "at a",
+    "ba van",
+    "have enough",
 }
+WHISPER_HALLUCINATION_SUBSTRINGS = (
+    "thank you very much",
+    "thanks very much",
+    "thank you so much",
+    "thank you for watching",
+    "thanks for watching",
+    "thank you for listening",
+    "thanks for listening",
+    "see you in the next video",
+    "see you next time",
+    "like and subscribe",
+    "dont forget to subscribe",
+    "please subscribe",
+)
 
 
 def _clean_grammar_phrase(text):
     words = re.sub(r"[^a-z0-9\s]", " ", str(text or "").lower()).split()
     return " ".join(words)
+
+
+def is_whisper_hallucination(text):
+    """Return True if transcript matches known Whisper silence hallucinations or filler."""
+    norm = _clean_grammar_phrase(text)
+    if not norm:
+        return True
+    if norm in IGNORED_SHORT_TRANSCRIPTS:
+        return True
+    for sub in WHISPER_HALLUCINATION_SUBSTRINGS:
+        if sub in norm:
+            return True
+    return False
 
 
 def build_nav_command_grammar(destinations_path="destinations.json"):
@@ -112,11 +158,7 @@ def build_nav_command_grammar(destinations_path="destinations.json"):
         "first",
         "second",
         "shivakumar",
-        "shiva kumar",
         "atavi",
-        "at a vee",
-        "good egg",
-        "gaddy gay",
     ]
     phrases = list(base_cmds)
     prompt_names = []
@@ -185,7 +227,7 @@ def filter_voice_transcript(text, allow_yesno=False):
         return ""
     if allow_yesno and norm in YESNO_CANONICAL:
         return YESNO_CANONICAL[norm]
-    if norm in IGNORED_SHORT_TRANSCRIPTS:
+    if is_whisper_hallucination(cleaned):
         return ""
     words = norm.split()
     if len(words) < 2 and norm not in ALLOWED_SINGLE_WORD_COMMANDS:
@@ -308,6 +350,38 @@ def can_open_input_device(device_index, samplerate=16000, blocksize=1280, channe
         return False, str(exc)
 
 
+HEADSET_MIC_KEYWORDS = (
+    "headset",
+    "hands-free",
+    "handsfree",
+    "headphone",
+    "earphone",
+    "earbud",
+    "airpods",
+    "buds",
+    "bluetooth",
+    "bt ",
+    "usb audio",
+    "usb mic",
+    "jbl",
+    "sony",
+    "bose",
+    "boat",
+    "oneplus",
+    "realme",
+    "nothing",
+)
+VIRTUAL_NOISE_DEVICES = ("stereo mix", "wave out", "what u hear")
+
+
+def is_headset_device(device_info):
+    """Return True if input device looks like a connected headset / Bluetooth / USB headset mic."""
+    name = str((device_info or {}).get("name") or "").lower()
+    if not name or any(bad in name for bad in VIRTUAL_NOISE_DEVICES):
+        return False
+    return any(kw in name for kw in HEADSET_MIC_KEYWORDS)
+
+
 def select_input_device(
     preferred=None,
     samplerate=16000,
@@ -319,7 +393,8 @@ def select_input_device(
 ):
     """
     Pick an audio input device matching preferred (index or name substring).
-    Falls back to the first device that opens cleanly if preferred is unavailable.
+    When preferred is None, '', or 'auto', defaults to a connected headset microphone
+    first, then the system default or remaining working input device.
     Returns (device_dict_or_None, used_fallback: bool, errors: list[(index, name, err)]).
     """
     if input_devices is None:
@@ -347,9 +422,12 @@ def select_input_device(
 
     by_idx = {d["index"]: d for d in input_devices}
     preferred_candidates = []
+    pref_str = str(preferred).strip() if preferred is not None else ""
+    auto_mode = pref_str.lower() in ("", "auto")
 
-    if preferred is not None and str(preferred).strip() != "":
-        pref_str = str(preferred).strip()
+    if auto_mode:
+        preferred_candidates = [d for d in input_devices if is_headset_device(d)]
+    else:
         if isinstance(preferred, int) or (pref_str.lstrip("-").isdigit()):
             pref_idx = int(pref_str)
             if pref_idx in by_idx:
@@ -381,23 +459,31 @@ def select_input_device(
     for d in ordered:
         ok, err = open_check_fn(d["index"])
         if ok:
-            used_fallback = bool(preferred_candidates) and (d["index"] not in preferred_indices)
-            if not preferred_candidates and preferred is not None and str(preferred).strip() != "":
-                used_fallback = True
+            used_fallback = (
+                not auto_mode
+                and (
+                    (bool(preferred_candidates) and (d["index"] not in preferred_indices))
+                    or (not preferred_candidates and pref_str != "")
+                )
+            )
             if verbose:
                 if used_fallback:
                     print(
                         f"[Voice] Preferred microphone '{preferred}' unavailable; "
-                        f"falling back to [{d['index']}] {d['name']} ({d['hostapi']})."
+                        f"mic chosen: [{d['index']}] {d['name']} ({d['hostapi']})."
+                    )
+                elif auto_mode and is_headset_device(d):
+                    print(
+                        f"[Voice] Mic chosen (headset default): [{d['index']}] {d['name']} ({d['hostapi']})."
                     )
                 else:
-                    print(f"[Voice] Selected microphone [{d['index']}]: {d['name']} ({d['hostapi']}).")
+                    print(f"[Voice] Mic chosen: [{d['index']}] {d['name']} ({d['hostapi']}).")
             return d, used_fallback, errors
         errors.append((d["index"], d["name"], err))
         if verbose:
             print(f"[Voice] Could not open [{d['index']}] {d['name']}: {err}")
 
-    return None, bool(preferred_candidates), errors
+    return None, (not auto_mode and bool(preferred_candidates)), errors
 
 
 class AdaptiveVAD:
@@ -532,6 +618,7 @@ class VoiceEngine:
         is_tts_busy_fn=None,
         clear_tts_fn=None,
         beep_fn=play_listening_beep,
+        on_listening_state_change=None,
     ):
         raw_engine = str(wake_engine or "vosk").strip().lower()
         if raw_engine in ("oww", "openwakeword"):
@@ -579,6 +666,7 @@ class VoiceEngine:
         self.is_tts_busy_fn = is_tts_busy_fn
         self.clear_tts_fn = clear_tts_fn
         self.beep_fn = beep_fn
+        self.on_listening_state_change = on_listening_state_change
 
         self.samplerate = 16000
         self.blocksize = 1280  # 80 ms chunk for VAD, command capture, and wake detectors
@@ -599,6 +687,9 @@ class VoiceEngine:
         self.vosk_yesno_rec = None
         self.active_vosk_command_grammar = None
         self.confirmation_active = False
+        self._capturing_audio = False
+        self._last_vosk_raw_text = ""
+        self._vosk_heard_something = False
         self.last_transcript_info = {"text": "", "confidence": None, "source": "", "words": []}
         self._last_vosk_partial = ""
         self._last_wake_trigger_mono = -1e9
@@ -866,9 +957,22 @@ class VoiceEngine:
         with self._lock:
             self._followup_pending_after_tts = dur
 
+    def _notify_listening_state(self):
+        cb = getattr(self, "on_listening_state_change", None)
+        if cb is not None:
+            try:
+                cb(bool(self._capturing_audio or self.confirmation_active))
+            except Exception:
+                pass
+
+    def _set_capturing_audio(self, capturing):
+        self._capturing_audio = bool(capturing)
+        self._notify_listening_state()
+
     def set_confirmation_active(self, active):
         """Enable/disable dedicated Vosk yes/no confirmation grammar mode."""
         self.confirmation_active = bool(active)
+        self._notify_listening_state()
 
     def open_confirmation_window(self, duration_s=6.0):
         """
@@ -876,6 +980,7 @@ class VoiceEngine:
         ("Did you mean <place>? Say yes or no."), even when nav_only=True.
         """
         self.confirmation_active = True
+        self._notify_listening_state()
         with self._lock:
             self._followup_pending_after_tts = float(duration_s)
 
@@ -899,9 +1004,14 @@ class VoiceEngine:
     def _transcribe_with_vosk_grammar(self, audio_data, yesno_only=False):
         """
         Recognize command (or yes/no confirmation) via Vosk with SetWords(True).
+        Accepts a result ONLY if (after stripping [unk]) it matches exactly ONE full
+        grammar phrase; rejects chained word salad.
         Returns (filtered_text, avg_word_confidence_or_None, word_items).
         """
-        rec = self.vosk_yesno_rec if (yesno_only or self.confirmation_active) else self.vosk_cmd_rec
+        self._last_vosk_raw_text = ""
+        self._vosk_heard_something = False
+        allow_yn = bool(yesno_only or self.confirmation_active)
+        rec = self.vosk_yesno_rec if allow_yn else self.vosk_cmd_rec
         if rec is None or audio_data is None or len(audio_data) == 0:
             return "", None, []
         try:
@@ -909,11 +1019,49 @@ class VoiceEngine:
             pcm16 = self._to_pcm16(audio_data)
             rec.AcceptWaveform(pcm16.tobytes())
             res = json.loads(rec.FinalResult() or "{}")
-            raw_text, avg_conf, word_items = self._extract_vosk_result(res)
-            if not raw_text or "[unk]" in raw_text.split():
+            raw_text, raw_conf, word_items = self._extract_vosk_result(res)
+            self._last_vosk_raw_text = raw_text
+            self._vosk_heard_something = bool(raw_text.strip())
+            if not raw_text:
+                return "", raw_conf, word_items
+
+            kept_tokens = [
+                tok for tok in raw_text.split()
+                if tok.lower() not in ("[unk]", "<unk>")
+            ]
+            stripped = _clean_grammar_phrase(" ".join(kept_tokens))
+            kept_confs = [
+                float(w["conf"])
+                for w in word_items
+                if "conf" in w and str(w.get("word") or "").lower() not in ("[unk]", "<unk>")
+            ]
+            avg_conf = (sum(kept_confs) / len(kept_confs)) if kept_confs else raw_conf
+            if not stripped:
                 return "", avg_conf, word_items
-            allow_yn = bool(yesno_only or self.confirmation_active)
-            filtered = filter_voice_transcript(raw_text, allow_yesno=allow_yn)
+
+            if allow_yn:
+                valid_phrases = {
+                    _clean_grammar_phrase(p)
+                    for p in DEFAULT_YESNO_GRAMMAR
+                    if p != "[unk]"
+                }
+            else:
+                src_grammar = (
+                    self.active_vosk_command_grammar
+                    if self.active_vosk_command_grammar is not None
+                    else (self.command_grammar or [])
+                )
+                valid_phrases = {
+                    _clean_grammar_phrase(p)
+                    for p in src_grammar
+                    if p != "[unk]"
+                }
+
+            if stripped not in valid_phrases:
+                print(f"[Vosk Rejected]: multi-phrase/word salad {stripped!r} (raw={raw_text!r})")
+                return "", avg_conf, word_items
+
+            filtered = filter_voice_transcript(stripped, allow_yesno=allow_yn)
             if filtered:
                 conf_disp = f"{avg_conf:.2f}" if avg_conf is not None else "n/a"
                 label = "Vosk Yes/No" if allow_yn else "Vosk Command"
@@ -930,12 +1078,23 @@ class VoiceEngine:
             return self.last_transcript_info
 
         allow_yn = bool(yesno_only or self.confirmation_active)
+        rec = self.vosk_yesno_rec if allow_yn else self.vosk_cmd_rec
         vosk_text, avg_conf, word_items = self._transcribe_with_vosk_grammar(audio_data, yesno_only=allow_yn)
         if vosk_text:
             self.last_transcript_info = {
                 "text": vosk_text,
                 "confidence": avg_conf,
                 "source": "vosk_yesno" if allow_yn else "vosk",
+                "words": word_items,
+            }
+            return self.last_transcript_info
+
+        # In nav_only mode, only fall back to Whisper when Vosk heard nothing at all.
+        if self.nav_only and rec is not None and self._vosk_heard_something:
+            self.last_transcript_info = {
+                "text": "",
+                "confidence": avg_conf,
+                "source": "vosk_rejected",
                 "words": word_items,
             }
             return self.last_transcript_info
@@ -951,8 +1110,24 @@ class VoiceEngine:
         except TypeError:
             segments, _ = self.model.transcribe(audio_data, language="en")
         seg_list = list(segments)
-        raw = " ".join(segment.text for segment in seg_list).strip()
-        logprobs = [float(getattr(s, "avg_logprob")) for s in seg_list if getattr(s, "avg_logprob", None) is not None]
+
+        # Reject Whisper output when no_speech_prob > 0.5
+        ns_probs = [
+            float(getattr(s, "no_speech_prob"))
+            for s in seg_list
+            if getattr(s, "no_speech_prob", None) is not None
+        ]
+        if ns_probs and (sum(ns_probs) / len(ns_probs)) > 0.5:
+            return self.last_transcript_info
+        kept_segs = [
+            s for s in seg_list
+            if getattr(s, "no_speech_prob", None) is None or float(getattr(s, "no_speech_prob")) <= 0.5
+        ]
+        if not kept_segs:
+            return self.last_transcript_info
+
+        raw = " ".join(segment.text for segment in kept_segs).strip()
+        logprobs = [float(getattr(s, "avg_logprob")) for s in kept_segs if getattr(s, "avg_logprob", None) is not None]
         w_conf = min(1.0, math.exp(sum(logprobs) / len(logprobs))) if logprobs else None
         filtered = filter_voice_transcript(raw, allow_yesno=allow_yn)
         self.last_transcript_info = {
@@ -1281,22 +1456,30 @@ class VoiceEngine:
 
                             if pending_dur > 0.0:
                                 print(f"[Voice] Follow-up window active ({pending_dur:.0f}s, no wake word needed)...")
-                                self._drain_raw_queue()
-                                followup_audio = self._capture_utterance(
-                                    timeout_s=pending_dur,
-                                    play_beep=True,
-                                )
+                                self._set_capturing_audio(True)
+                                try:
+                                    self._drain_raw_queue()
+                                    followup_audio = self._capture_utterance(
+                                        timeout_s=pending_dur,
+                                        play_beep=True,
+                                    )
+                                finally:
+                                    self._set_capturing_audio(False)
                                 if followup_audio is not None:
                                     text = self._transcribe_audio(followup_audio)
                                     print(f"[Voice Follow-up]: {text!r}")
                                     if text:
+                                        self.confirmation_active = False
+                                        self._notify_listening_state()
                                         if self.clear_tts_fn is not None:
                                             self.clear_tts_fn()
                                         callback(text)
                                     else:
                                         self.confirmation_active = False
+                                        self._notify_listening_state()
                                 else:
                                     self.confirmation_active = False
+                                    self._notify_listening_state()
                                     print("[Voice] Follow-up window ended; returning to wake-word mode.")
                                 self._reset_wake_detector()
                                 self._drain_raw_queue()
@@ -1393,18 +1576,23 @@ class VoiceEngine:
                                         f"end_of_speech_to_wake={delay_ms:.1f} ms"
                                     )
                                 self._reset_wake_detector()
-                                if self.clear_tts_fn is not None:
-                                    try:
-                                        self.clear_tts_fn()
-                                    except Exception:
-                                        pass
-                                cmd_audio = self._capture_utterance(
-                                    timeout_s=self.command_timeout_s,
-                                    play_beep=True,
-                                )
+                                self._set_capturing_audio(True)
+                                try:
+                                    if self.clear_tts_fn is not None:
+                                        try:
+                                            self.clear_tts_fn()
+                                        except Exception:
+                                            pass
+                                    cmd_audio = self._capture_utterance(
+                                        timeout_s=self.command_timeout_s,
+                                        play_beep=True,
+                                    )
+                                finally:
+                                    self._set_capturing_audio(False)
                                 cmd_text = self._transcribe_audio(cmd_audio) if cmd_audio is not None else ""
                                 if cmd_text:
-                                    print(f"[Whisper Command]: {cmd_text!r}")
+                                    cmd_src = self.last_transcript_info.get("source") or "voice"
+                                    print(f"[Voice Command ({cmd_src})]: {cmd_text!r}")
                                     callback(cmd_text)
                                 else:
                                     print("[Voice] Empty command or silence after wake trigger.")

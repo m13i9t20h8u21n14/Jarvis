@@ -52,7 +52,7 @@ FAKE_DEVICES = [
 
 def test_config_and_cli_mic_wake_resolution():
     cfg = load_config(str(PROJECT_ROOT / "config.json"))
-    assert get_microphone(cfg) == "Microphone Array"
+    assert get_microphone(cfg) == "auto"
     assert get_wake_phrase(cfg) == "hey_jarvis"
     assert get_wake_threshold(cfg) == 0.6
     assert get_vad_min_rms(cfg) == 0.005
@@ -60,7 +60,7 @@ def test_config_and_cli_mic_wake_resolution():
     args_default = parse_args([])
     assert args_default.mic is None
     assert args_default.debug_wake is False
-    assert resolve_microphone(args_default, cfg) == "Microphone Array"
+    assert resolve_microphone(args_default, cfg) == "auto"
 
     args_idx = parse_args(["--mic", "3", "--debug-wake"])
     assert resolve_microphone(args_idx, cfg) == 3
@@ -70,7 +70,7 @@ def test_config_and_cli_mic_wake_resolution():
     assert resolve_microphone(args_name, cfg) == "Headset"
 
 
-def test_mic_selection_and_fallback():
+def test_mic_selection_and_fallback(capsys):
     # Exact substring match succeeds
     dev, fallback, _ = select_input_device(
         preferred="Microphone Array",
@@ -81,6 +81,20 @@ def test_mic_selection_and_fallback():
     )
     assert dev["index"] == 3
     assert fallback is False
+
+    # Auto mode defaults to headset when connected & openable (even if system default is Microphone Array)
+    _ = capsys.readouterr()
+    dev_hs, fallback_hs, _ = select_input_device(
+        preferred="auto",
+        input_devices=FAKE_DEVICES,
+        open_check_fn=lambda idx: (True, None),
+        default_input_index=3,
+        verbose=True,
+    )
+    out_hs = capsys.readouterr().out
+    assert dev_hs["index"] == 1 and "Headset" in dev_hs["name"]
+    assert fallback_hs is False
+    assert "Mic chosen" in out_hs and "Headset Microphone" in out_hs
 
     # Configured Headset fails -> falls back to first working device (index 3)
     dev_fb, fallback_fb, errs = select_input_device(
@@ -93,6 +107,62 @@ def test_mic_selection_and_fallback():
     assert dev_fb["index"] == 3
     assert fallback_fb is True
     assert len(errs) >= 1
+
+
+def test_speech_muted_during_capture_and_confirmation():
+    import queue
+    from unittest import mock
+    import assistant
+
+    while not assistant.tts_queue.empty():
+        try:
+            assistant.tts_queue.get_nowait()
+        except queue.Empty:
+            break
+
+    haptics_mock = mock.MagicMock()
+    prev_haptics = assistant._active_haptics
+    assistant._active_haptics = haptics_mock
+    try:
+        eng = VoiceEngine(nav_only=True, on_listening_state_change=assistant.set_voice_listening)
+
+        # Simulate wake detection -> command capture started
+        eng._set_capturing_audio(True)
+        assert assistant.is_voice_listening() is True
+
+        assistant.speak("Path is clear.", allow_network=False)
+        assistant.speak("Move left, large structure right, 3 steps.", allow_network=False, priority=assistant.PRIORITY_HAZARD)
+        assistant.speak("Drifting right. Step left.", allow_network=False)
+        assert assistant.tts_queue.empty(), "Non-critical speech must be paused during command capture"
+
+        # Critical Stop alert plays haptic-only (still not spoken via TTS)
+        assistant.speak("Stop, wall ahead, 1 step.", allow_network=False, priority=assistant.PRIORITY_HAZARD)
+        assert assistant.tts_queue.empty()
+        assert haptics_mock.trigger_both.call_count == 1
+
+        # Command capture finishes, then confirmation window opens
+        eng._set_capturing_audio(False)
+        assert assistant.is_voice_listening() is False
+
+        eng.open_confirmation_window(6.0)
+        assert assistant.is_voice_listening() is True
+        assistant.speak("Path is clear.", allow_network=False)
+        assistant.speak("Move right, person left, 4 steps.", allow_network=False, priority=assistant.PRIORITY_HAZARD)
+        assert assistant.tts_queue.empty(), "Non-critical speech must stay paused during yes/no confirmation"
+
+        # Confirmation ends -> speech resumes normally
+        eng.set_confirmation_active(False)
+        assert assistant.is_voice_listening() is False
+        assistant.speak("Path is clear.", allow_network=False)
+        assert not assistant.tts_queue.empty()
+    finally:
+        assistant.set_voice_listening(False)
+        assistant._active_haptics = prev_haptics
+        while not assistant.tts_queue.empty():
+            try:
+                assistant.tts_queue.get_nowait()
+            except queue.Empty:
+                break
 
 
 def test_adaptive_vad_and_clip_length():
