@@ -739,6 +739,7 @@ class TurnByTurnNavigator:
     STATIONARY_TIMEOUT_SEC = 20.0
     STATIONARY_MOVE_THRESHOLD_M = 2.5
     MIN_NAV_SPEECH_INTERVAL_SEC = 4.0
+    PENDING_ROUTE_TIMEOUT_SEC = 60.0
 
     def __init__(
         self,
@@ -798,6 +799,7 @@ class TurnByTurnNavigator:
         self.stationary_repeated = False
         self.pending_disambiguation = None
         self.pending_confirmation = None
+        self.pending_route = None
 
     @staticmethod
     def _extract_fix(loc):
@@ -873,16 +875,34 @@ class TurnByTurnNavigator:
         return True
 
     def start_route(self, dest, loc, now=None):
-        """Start campus turn-by-turn navigation to resolved destination."""
-        valid, err = self.ro.validate_gps_fix(loc)
+        """Start campus turn-by-turn navigation to resolved destination (queues pending_route up to 60 s if no GPS)."""
+        now_ts = time.time() if now is None else float(now)
+        best_loc = self.ro.select_best_recent_fix(loc, for_start=True) if hasattr(self.ro, "select_best_recent_fix") else loc
+        try:
+            valid, err = self.ro.validate_gps_fix(best_loc, for_start=True)
+        except TypeError:
+            valid, err = self.ro.validate_gps_fix(best_loc)
         if not valid:
-            return False, [err]
+            self.pending_route = {
+                "dest": dest,
+                "requested_at": now_ts,
+                "expires_at": now_ts + self.PENDING_ROUTE_TIMEOUT_SEC,
+            }
+            self.logger.log("instruction", "Waiting for GPS.", loc=loc)
+            return False, ["Waiting for GPS."]
 
-        fix, _age = self._extract_fix(loc)
+        self.pending_route = None
+        fix, _age = self._extract_fix(best_loc)
         lat = float(fix["lat"])
         lon = float(fix["lon"])
         if not self.ro.is_inside_start_geofence(lat, lon):
-            return False, ["Navigation is only available inside Siddaganga Mutt."]
+            msg = (
+                self.ro.format_outside_geofence_message(lat, lon)
+                if hasattr(self.ro, "format_outside_geofence_message")
+                else "Navigation is only available inside Siddaganga Mutt."
+            )
+            self.logger.log("instruction", msg, loc=best_loc)
+            return False, [msg]
 
         if fix.get("speed") is not None and float(fix["speed"]) > 0.5 and fix.get("bearing") is not None:
             self.current_heading = float(fix["bearing"]) % 360.0
@@ -890,7 +910,6 @@ class TurnByTurnNavigator:
         if not self._plan_route(lat, lon, dest):
             return False, ["I don't know that place."]
 
-        now_ts = time.time() if now is None else float(now)
         self.active = True
         self.ro.nav_active = True
         self.ro.outside_streak = 0
@@ -908,7 +927,7 @@ class TurnByTurnNavigator:
         self.last_instruction = start_msg
         self.pending_instruction = start_msg
         self.last_nav_speak_time = now_ts
-        self.logger.log("instruction", start_msg, loc=loc)
+        self.logger.log("instruction", start_msg, loc=best_loc)
         return True, [start_msg]
 
     def stop(self):
@@ -921,6 +940,7 @@ class TurnByTurnNavigator:
         self.pending_repeat_after_hazard = False
         self.pending_disambiguation = None
         self.pending_confirmation = None
+        self.pending_route = None
 
     def _begin_route_or_confirm(self, match, loc, now, heard_text, voice_confidence, is_exact):
         """
@@ -1116,26 +1136,53 @@ class TurnByTurnNavigator:
 
     def update(self, loc, now=None, hazard_active=False):
         """
-        Advance turn-by-turn navigation on incoming GPS state.
+        Advance turn-by-turn navigation on incoming GPS state, or auto-start a pending route
+        when the first valid GPS fix arrives (timing out after 60 s).
         Returns list of (event_type, spoken_text, allow_network) tuples to speak.
         """
+        now_ts = time.time() if now is None else float(now)
+
+        if not self.active and self.pending_route is not None:
+            pending = self.pending_route
+            if now_ts >= float(pending["expires_at"]):
+                self.pending_route = None
+                msg = "GPS signal too weak. Move to open sky and try again."
+                self.logger.log("instruction", msg, loc=loc)
+                return [("instruction", msg, False)]
+
+            best_loc = self.ro.select_best_recent_fix(loc, for_start=True) if hasattr(self.ro, "select_best_recent_fix") else loc
+            try:
+                valid_start, _err = self.ro.validate_gps_fix(best_loc, for_start=True)
+            except TypeError:
+                valid_start, _err = self.ro.validate_gps_fix(best_loc)
+            if valid_start:
+                dest = pending["dest"]
+                self.pending_route = None
+                _ok, msgs = self.start_route(dest, best_loc, now=now_ts)
+                self.pending_route = None
+                return [("start", m, False) for m in msgs]
+            return []
+
         if not self.active or self.current_dest is None:
             return []
 
-        now_ts = time.time() if now is None else float(now)
+        best_loc = self.ro.select_best_recent_fix(loc, for_start=False) if hasattr(self.ro, "select_best_recent_fix") else loc
 
         # 1. Campus geofence hysteresis check
-        stop_msg = self.ro.check_navigation_geofence(loc)
+        stop_msg = self.ro.check_navigation_geofence(best_loc)
         if stop_msg:
             self.stop()
-            self.logger.log("instruction", stop_msg, loc=loc)
+            self.logger.log("instruction", stop_msg, loc=best_loc)
             return [("instruction", stop_msg, True)]
 
-        valid, _err = self.ro.validate_gps_fix(loc)
+        try:
+            valid, _err = self.ro.validate_gps_fix(best_loc, for_start=False)
+        except TypeError:
+            valid, _err = self.ro.validate_gps_fix(best_loc)
         if not valid:
             return []
 
-        fix, _age = self._extract_fix(loc)
+        fix, _age = self._extract_fix(best_loc)
         lat = float(fix["lat"])
         lon = float(fix["lon"])
         fix_key = (fix.get("received_at"), fix.get("phone_time"))
@@ -1321,7 +1368,8 @@ class TurnByTurnNavigator:
 
         # 11. Stationary timeout -> repeat current instruction once after 20 s
         if (
-            self.anchor_time is not None
+            is_new_fix
+            and self.anchor_time is not None
             and (now_ts - self.anchor_time) >= self.STATIONARY_TIMEOUT_SEC
             and not self.stationary_repeated
             and self.last_instruction

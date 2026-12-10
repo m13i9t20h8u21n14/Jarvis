@@ -7,6 +7,11 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import nearest_points
 from pyproj import Transformer
 
+try:
+    from config_manager import get_nav_tuning as _get_nav_tuning
+except ImportError:
+    _get_nav_tuning = None
+
 from hazard_database import HazardDatabase
 
 try:
@@ -38,7 +43,10 @@ MAX_STEP_LENGTH_M = 1.0
 DEFAULT_STEP_LENGTH_M = 0.75
 MAX_FIX_AGE_SEC = 10.0
 MAX_FIX_ACCURACY_M = 25.0
+START_MAX_FIX_ACCURACY_M = 30.0
 MAX_FUTURE_SKEW_SEC = 5.0
+RECENT_GOOD_FIX_WINDOW_SEC = 5.0
+WORSE_ACCURACY_MULTIPLIER = 2.0
 GEOFENCE_START_SHRINK_M = 10.0
 GEOFENCE_STOP_EXPAND_M = 15.0
 GEOFENCE_CLIP_BUFFER_M = 5.0
@@ -61,10 +69,24 @@ class RouteOptimizer:
         hazard_db: HazardDatabase = None,
         osm_file: str = "siddaganga.osm",
         risk_csv: str = None,
+        max_fix_accuracy_m: float = None,
+        start_max_accuracy_m: float = None,
     ):
         self.hazard_db = hazard_db
         self.osm_file = osm_file
         self.risk_csv = risk_csv
+
+        tuning = _get_nav_tuning() if _get_nav_tuning is not None else {}
+        self.max_fix_accuracy_m = float(
+            max_fix_accuracy_m
+            if max_fix_accuracy_m is not None
+            else tuning.get("gps_max_accuracy_m", MAX_FIX_ACCURACY_M)
+        )
+        self.start_max_accuracy_m = float(
+            start_max_accuracy_m
+            if start_max_accuracy_m is not None
+            else tuning.get("gps_start_max_accuracy_m", max(START_MAX_FIX_ACCURACY_M, self.max_fix_accuracy_m))
+        )
 
         self.graph = None
         self.graph_stats = {}
@@ -88,6 +110,7 @@ class RouteOptimizer:
         self.outside_streak = 0
         self._last_checked_fix_key = None
         self._newest_phone_ts = None
+        self._recent_valid_fixes = []
 
         if osm_file and os.path.exists(osm_file):
             self.load_campus_map(osm_file)
@@ -375,14 +398,52 @@ class RouteOptimizer:
         """True if point is outside the campus boundary expanded by 15 m."""
         return not self.is_inside_stop_geofence(lat, lon)
 
-    def validate_gps_fix(self, loc):
+    def distance_outside_campus_m(self, lat, lon):
+        """Return metric distance outside campus_poly_proj in meters (0.0 if inside)."""
+        if self.campus_poly_proj is None or self._to_metric_crs is None:
+            return None
+        mx, my = self._to_metric_crs.transform(float(lon), float(lat))
+        pt = Point(mx, my)
+        if self.campus_poly_proj.contains(pt):
+            return 0.0
+        return float(self.campus_poly_proj.distance(pt))
+
+    def format_outside_geofence_message(self, lat, lon):
+        """Return 'You are about X metres outside Siddaganga Mutt.' using projected distance."""
+        dist_m = self.distance_outside_campus_m(lat, lon)
+        if dist_m is None:
+            return "Navigation is only available inside Siddaganga Mutt."
+        dist_rounded = max(1, int(round(dist_m)))
+        return f"You are about {dist_rounded} metres outside Siddaganga Mutt."
+
+    def _prune_recent_valid_fixes(self, now_epoch, max_acc=None):
+        """Keep only valid fixes observed within the last RECENT_GOOD_FIX_WINDOW_SEC."""
+        limit = float(max_acc if max_acc is not None else self.start_max_accuracy_m)
+        kept = []
+        for obs_t, ref_ts, acc_f, fix_obj in self._recent_valid_fixes:
+            if (now_epoch - obs_t) > RECENT_GOOD_FIX_WINDOW_SEC:
+                continue
+            if acc_f > limit:
+                continue
+            if ref_ts is not None and (now_epoch - ref_ts) > MAX_FIX_AGE_SEC:
+                continue
+            kept.append((obs_t, ref_ts, acc_f, fix_obj))
+        self._recent_valid_fixes = kept
+        return kept
+
+    def validate_gps_fix(self, loc, for_start=False):
         """
         Validate a GPS fix returned by get_current_location() or synthetic fix dict/tuple.
-        Enforces fix timestamp age (preferring phone location.timestamp), accuracy <= 25 m,
-        and ignores out-of-order fixes older than the newest accepted fix during active nav.
+        Uses start_max_accuracy_m (default 30 m) when for_start=True, else max_fix_accuracy_m (25 m).
+        Enforces fix timestamp age, rejects > 2x accuracy regressions vs valid fixes in the
+        last 5 s, and ignores out-of-order fixes older than the newest accepted fix during active nav.
         Returns (valid: bool, error_message: str | None).
         """
         import time as _time
+
+        now_epoch = _time.time()
+        acc_limit = self.start_max_accuracy_m if for_start else self.max_fix_accuracy_m
+        recent_good = self._prune_recent_valid_fixes(now_epoch, max_acc=acc_limit)
 
         if loc is None:
             return False, "Waiting for location."
@@ -408,7 +469,6 @@ class RouteOptimizer:
             except (ValueError, TypeError):
                 fix_ts = None
 
-        now_epoch = _time.time()
         if fix_ts is not None and (fix_ts - now_epoch) > MAX_FUTURE_SKEW_SEC:
             return False, "Waiting for location."
 
@@ -420,16 +480,49 @@ class RouteOptimizer:
             return False, "Waiting for location."
 
         acc = fix.get("accuracy")
-        if acc is None or float(acc) > MAX_FIX_ACCURACY_M:
+        if acc is None:
+            return False, "Waiting for location."
+        acc_f = float(acc)
+        if acc_f > acc_limit:
             return False, "Waiting for location."
 
         if fix_ts is not None:
             if self.nav_active and self._newest_phone_ts is not None and fix_ts < self._newest_phone_ts:
                 return False, "Waiting for location."
-            if self._newest_phone_ts is None or fix_ts > self._newest_phone_ts:
-                self._newest_phone_ts = fix_ts
+
+        # If a valid fix in the last 5 s was more than 2x better, keep the good one
+        if recent_good:
+            best_acc = min(r[2] for r in recent_good)
+            if acc_f > (WORSE_ACCURACY_MULTIPLIER * best_acc):
+                return False, "Waiting for location."
+
+        if fix_ts is not None and (self._newest_phone_ts is None or fix_ts > self._newest_phone_ts):
+            self._newest_phone_ts = fix_ts
+
+        eff_ts = fix_ts if fix_ts is not None else (now_epoch - float(age))
+        # Avoid duplicating identical fix objects across rapid calls
+        if not recent_good or recent_good[-1][3] is not loc or abs(recent_good[-1][2] - acc_f) > 1e-6:
+            self._recent_valid_fixes.append((now_epoch, eff_ts, acc_f, loc))
 
         return True, None
+
+    def select_best_recent_fix(self, loc, for_start=False):
+        """
+        Validate `loc` and return the best valid fix from the last 5 s when a new fix is
+        missing, > max_acc, or > 2x worse than a recent valid fix.
+        """
+        import time as _time
+
+        valid, _err = self.validate_gps_fix(loc, for_start=for_start)
+        now_epoch = _time.time()
+        acc_limit = self.start_max_accuracy_m if for_start else self.max_fix_accuracy_m
+        recent_good = self._prune_recent_valid_fixes(now_epoch, max_acc=acc_limit)
+        if valid:
+            return loc
+        if recent_good:
+            best = min(recent_good, key=lambda r: (r[2], -(r[1] or 0.0)))
+            return best[3]
+        return loc
 
     def check_navigation_geofence(self, loc):
         """
@@ -475,6 +568,7 @@ class RouteOptimizer:
         self.outside_streak = 0
         self._last_checked_fix_key = None
         self._newest_phone_ts = None
+        self._recent_valid_fixes = []
 
     def _resolve_destination(self, destination_name):
         """Resolve spoken destination query to a campus building or landmark."""
@@ -851,16 +945,17 @@ class RouteOptimizer:
         Validate GPS fix + start geofence (boundary - 10 m) and compute local route.
         Returns a list of spoken instructions or an error message string.
         """
-        valid, err = self.validate_gps_fix(loc)
+        best_loc = self.select_best_recent_fix(loc, for_start=True)
+        valid, err = self.validate_gps_fix(best_loc, for_start=True)
         if not valid:
             return err
 
-        fix = loc.fix if hasattr(loc, "fix") else (loc if isinstance(loc, dict) else loc[0])
+        fix = best_loc.fix if hasattr(best_loc, "fix") else (best_loc if isinstance(best_loc, dict) else best_loc[0])
         start_lat = float(fix["lat"])
         start_lon = float(fix["lon"])
 
         if not self.is_inside_start_geofence(start_lat, start_lon):
-            return "Navigation is only available inside Siddaganga Mutt."
+            return self.format_outside_geofence_message(start_lat, start_lon)
 
         res = self.calculate_route_to_place(
             start_lat,
@@ -888,7 +983,7 @@ class RouteOptimizer:
             return ["Campus map is not loaded."]
 
         if check_geofence and not self.is_inside_start_geofence(start_lat, start_lon):
-            return ["Navigation is only available inside Siddaganga Mutt."]
+            return [self.format_outside_geofence_message(start_lat, start_lon)]
 
         details = self.calculate_route_details(start_lat, start_lon, destination_name, step_length=step_length)
         if details is None:

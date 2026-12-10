@@ -90,7 +90,7 @@ def test_geofence_outside_and_inside():
     # Outside boundary (e.g. Tumkur Railway Station / well outside campus)
     out_loc = make_fix(13.3323, 77.1084, age=1.0, accuracy=5.0, seq=1)
     res_out = ro.start_campus_navigation(out_loc, "Dining Hall")
-    assert res_out == "Navigation is only available inside Siddaganga Mutt."
+    assert isinstance(res_out, str) and res_out.startswith("You are about ") and res_out.endswith("metres outside Siddaganga Mutt.")
     assert not ro.nav_active
 
     # Inside shrunk (-10m) boundary (e.g., center of campus near Dining Hall / Atrium)
@@ -153,9 +153,13 @@ def test_stale_and_inaccurate_fixes():
     # Stale fix (> 10 s)
     stale = make_fix(13.3212, 77.1482, age=11.0, accuracy=5.0, seq=1)
     assert ro.start_campus_navigation(stale, "Dining Hall") == "Waiting for location."
-    # Poor accuracy (> 25 m)
-    bad_acc = make_fix(13.3212, 77.1482, age=1.0, accuracy=30.0, seq=2)
-    assert ro.start_campus_navigation(bad_acc, "Dining Hall") == "Waiting for location."
+    # Poor accuracy: > 30 m rejected to start a route; 30 m accepted to start; > 25 m rejected for turn cues
+    ro_acc = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    bad_start = make_fix(13.3212, 77.1482, age=1.0, accuracy=35.0, seq=2)
+    assert ro_acc.start_campus_navigation(bad_start, "Dining Hall") == "Waiting for location."
+    ok_start = make_fix(13.3212, 77.1482, age=1.0, accuracy=29.0, seq=3)
+    assert ro_acc.validate_gps_fix(ok_start, for_start=True)[0] is True
+    assert ro_acc.validate_gps_fix(ok_start, for_start=False)[0] is False
 
 
 def test_stride_calibration_and_config_persistence():

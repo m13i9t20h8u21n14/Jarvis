@@ -76,6 +76,16 @@ def test_nav_vocabulary_covers_all_destinations_and_step_ranges():
     assert "Say list places to hear them." in vocab
     assert "Say the place name again." in vocab
     assert "Did you mean Kalyani? Say yes or no." in vocab
+    assert "Waiting for GPS." in vocab
+    assert "GPS signal too weak. Move to open sky and try again." in vocab
+    assert "You are about." in vocab
+    assert "outside Siddaganga Mutt." in vocab
+    names_str = ", ".join(d.get("spoken_name") or d.get("osm_name") for d in destinations)
+    assert f"Campus destinations are: {names_str}." in vocab
+
+    alert_vocab = set(assistant.build_alert_vocabulary(assistant.APP_CONFIG))
+    for startup_line in ("Jarvis online.", "Nav only mode.", "Say Jarvis.", "Say Hey Jarvis."):
+        assert startup_line in alert_vocab
 
 
 def test_build_alert_vocabulary_includes_nav_vocabulary():
@@ -144,6 +154,10 @@ def test_decompose_tts_fragments_composes_from_cached_pieces(tmp_path):
     # 5. Last-leg approach: "<building> entrance, <N> steps <rel_dir>."
     frags_last = orig_decompose("Dining Hall entrance, 18 steps to your left.", cache_dir=str(tmp_path))
     assert frags_last == ["Dining Hall entrance.", "18 steps.", "To your left."]
+
+    # 6. Geofence outside distance decomposes into quantized cached fragments
+    frags_out = orig_decompose("You are about 143 metres outside Siddaganga Mutt.", cache_dir=str(tmp_path))
+    assert frags_out == ["You are about.", "140 metres.", "outside Siddaganga Mutt."]
 
 
 def test_tts_loop_uses_cache_and_falls_back_to_pyttsx3_only_outside_set(tmp_path):

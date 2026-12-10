@@ -27,6 +27,7 @@ from voice_engine import (
 from gps_receiver import (
     GPS_FILENAME,
     ensure_gps_receiver,
+    get_best_recent_location,
     get_current_location,
     get_gpslogger_url,
     get_lan_ips,
@@ -470,8 +471,12 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         "Starting.",
         "Recalculating.",
         "Waiting for location.",
+        "Waiting for GPS.",
+        "GPS signal too weak. Move to open sky and try again.",
         "Navigation is only available inside Siddaganga Mutt.",
         "You have left Siddaganga Mutt.",
+        "You are about.",
+        "outside Siddaganga Mutt.",
         "Navigation stopped.",
         "I don't know that place.",
         "No active navigation.",
@@ -509,6 +514,12 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
             phrases.add(f"{building} entrance.")
             phrases.add(f"{building} entrance is right in front of you.")
     phrases.add("Say the place name again.")
+
+    if spoken_dests:
+        names = ", ".join(b for b, _w in spoken_dests)
+        phrases.add(f"Campus destinations are: {names}.")
+    for m_val in list(range(1, 31)) + list(range(40, 501, 10)) + list(range(600, 5001, 100)):
+        phrases.add(f"{m_val} {'metre' if m_val == 1 else 'metres'}.")
 
     gadduges = [b for b, _w in spoken_dests if "gadduge" in b.lower()]
     if len(gadduges) >= 2:
@@ -591,6 +602,19 @@ def decompose_tts_fragments(sentence, cache_dir=TTS_CACHE_DIR):
         rel_cap = "Straight ahead." if rel == "straight ahead" else f"{rel.capitalize()}."
         return [f"{bldg} entrance.", _step_fragment(n), rel_cap]
 
+    # "You are about <N> metres outside Siddaganga Mutt."
+    m = re.match(r"^You are about\s+(\d+)\s+metres?\s+outside Siddaganga Mutt\.?$", norm, flags=re.IGNORECASE)
+    if m:
+        raw_m = max(1, int(m.group(1)))
+        if raw_m <= 30:
+            q_m = raw_m
+        elif raw_m <= 500:
+            q_m = min(500, max(40, int(round(raw_m / 10.0) * 10)))
+        else:
+            q_m = min(5000, max(600, int(round(raw_m / 100.0) * 100)))
+        unit = "metre" if q_m == 1 else "metres"
+        return ["You are about.", f"{q_m} {unit}.", "outside Siddaganga Mutt."]
+
     return [norm]
 
 
@@ -672,6 +696,12 @@ def build_alert_vocabulary(config_data, class_names=None, destinations_path="des
         "Please wait while I load the 3D vision systems.",
         "This may take a moment.",
         "Systems online.",
+        "Jarvis online.",
+        "Nav only mode.",
+        "Say Jarvis.",
+        "Say Hey Jarvis.",
+        "Say computer.",
+        f"Say {wake_display}.",
         "I am scanning the area.",
         f"Say '{wake_display}' if you need my assistance.",
         "Say 'Jarvis' if you need my assistance.",
@@ -1300,8 +1330,12 @@ def main():
     
     risk_engine = RiskScoringEngine()
     hazard_db = HazardDatabase()
-    route_optimizer = RouteOptimizer(hazard_db)
     nav_tuning = get_nav_tuning(APP_CONFIG)
+    route_optimizer = RouteOptimizer(
+        hazard_db,
+        max_fix_accuracy_m=nav_tuning["gps_max_accuracy_m"],
+        start_max_accuracy_m=nav_tuning["gps_start_max_accuracy_m"],
+    )
     navigator = TurnByTurnNavigator(
         route_optimizer,
         step_length=get_step_length(APP_CONFIG),
@@ -1371,7 +1405,8 @@ def main():
     def check_initial_gps():
         deadline = time.time() + 30.0
         while not quit_flag:
-            valid_fix, _ = route_optimizer.validate_gps_fix(get_current_location())
+            cur = get_best_recent_location(max_accuracy_m=route_optimizer.start_max_accuracy_m)
+            valid_fix, _ = route_optimizer.validate_gps_fix(cur, for_start=True)
             if valid_fix:
                 speak("GPS connected.", allow_network=False)
                 return
@@ -1430,15 +1465,17 @@ def main():
         if not ret:
             continue
 
-        # Turn-by-turn campus navigation tick (hazards always take priority)
-        if navigator.active:
-            cur_loc = get_current_location()
+        # Turn-by-turn campus navigation & pending-GPS route start (hazards always take priority)
+        if navigator.active or getattr(navigator, "pending_route", None) is not None:
+            is_pending_only = (not navigator.active) and (getattr(navigator, "pending_route", None) is not None)
+            acc_cap = route_optimizer.start_max_accuracy_m if is_pending_only else route_optimizer.max_fix_accuracy_m
+            cur_loc = get_best_recent_location(max_accuracy_m=acc_cap)
             hazard_active = (is_speaking and current_tts_priority == PRIORITY_HAZARD) or (
                 (time.time() - last_hazard_spoken_time) < 1.5
             )
-            valid_fix, _fix_err = route_optimizer.validate_gps_fix(cur_loc)
-            if not valid_fix:
-                if time.time() - last_waiting_gps_warning > 10.0:
+            if navigator.active:
+                valid_fix, _fix_err = route_optimizer.validate_gps_fix(cur_loc, for_start=False)
+                if not valid_fix and (time.time() - last_waiting_gps_warning > 10.0):
                     speak("Waiting for location.", allow_network=False, priority=PRIORITY_NAV)
                     last_waiting_gps_warning = time.time()
             nav_events = navigator.update(cur_loc, hazard_active=hazard_active)
@@ -1520,7 +1557,7 @@ def main():
                 route_target, route_payload = route_user_command(
                     question,
                     navigator,
-                    loc=get_current_location(),
+                    loc=get_best_recent_location(max_accuracy_m=route_optimizer.start_max_accuracy_m),
                     calibration_active=(calibration_start_fix is not None),
                     nav_only=active_nav_only,
                     voice_confidence=voice_confidence,
@@ -2037,13 +2074,9 @@ def main():
             has_bad_floor = bool(stair_detector and stair_detector.has_bad_floor_fit)
             if safe_floor_mask is not None and not has_bad_floor:
                 current_time = time.time()
-                # Condition (a): first clear after a hazard
-                can_speak_first_clear = (last_spoken_obstacle != "Clear" and (current_time - last_hazard_time >= 3.0))
-
-                # Condition (b): periodic repeat while walking freely
-                can_speak_repeat_clear = (last_spoken_obstacle == "Clear" and (current_time - last_clear_time >= 10.0))
-
-                if can_speak_first_clear or can_speak_repeat_clear:
+                # Speak "Path is clear." strictly once after an actual hazard clears (never on a timer)
+                had_active_hazard = bool(last_spoken_obstacle) and (last_spoken_obstacle != "Clear")
+                if had_active_hazard and (current_time - last_hazard_time >= 3.0):
                     speak("Path is clear.", allow_network=False)
                     last_clear_time = current_time
                     last_spoken_obstacle = "Clear"

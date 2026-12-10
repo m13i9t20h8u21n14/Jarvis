@@ -55,6 +55,8 @@ DEFAULT_CONFIG = {
     "arrival_radius_meters": 10.0,
     "water_caution_radius_meters": 25.0,
     "turn_now_distance_meters": 7.0,
+    "gps_max_accuracy_m": 25.0,
+    "gps_start_max_accuracy_m": 30.0,
     "dataset_root": "../jarvis_datasets",
     "camera_url": "http://172.19.69.26:8080/video",
     "show_window": True,
@@ -166,11 +168,23 @@ def get_nav_tuning(config_data=None, path=None):
     arrival_m = float(config_data.get("arrival_radius_meters", 10.0))
     water_caution_m = float(config_data.get("water_caution_radius_meters", 25.0))
     turn_now_m = float(config_data.get("turn_now_distance_meters", 7.0))
+    gps_max_acc_m = float(config_data.get("gps_max_accuracy_m", 25.0))
+    gps_start_acc_m = float(config_data.get("gps_start_max_accuracy_m", max(30.0, gps_max_acc_m)))
     return {
         "arrival_radius_m": max(1.0, arrival_m),
         "water_caution_radius_m": max(1.0, water_caution_m),
         "turn_now_distance_m": max(1.0, turn_now_m),
+        "gps_max_accuracy_m": max(1.0, gps_max_acc_m),
+        "gps_start_max_accuracy_m": max(1.0, gps_start_acc_m),
     }
+
+def get_gps_max_accuracy_m(config_data=None, path=None):
+    """Return configured GPS accuracy limit for turn-by-turn cues (default 25.0 m)."""
+    return get_nav_tuning(config_data=config_data, path=path)["gps_max_accuracy_m"]
+
+def get_gps_start_max_accuracy_m(config_data=None, path=None):
+    """Return configured GPS accuracy limit for starting a route (default 30.0 m)."""
+    return get_nav_tuning(config_data=config_data, path=path)["gps_start_max_accuracy_m"]
 
 def get_nav_only(config_data=None, path=None):
     """Return whether outdoor nav-only mode (no Gemini calls, Vosk command grammar) is enabled."""

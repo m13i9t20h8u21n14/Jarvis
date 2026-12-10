@@ -13,6 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from gps_receiver import (
     ensure_gps_receiver,
+    get_best_recent_location,
     start_gps_server,
     get_current_location,
     save_latest_gps,
@@ -298,6 +299,46 @@ def test_ensure_gps_receiver_reuses_existing_port():
             os.remove(tmp_file)
 
 
+def test_good_fix_not_overwritten_by_worse_fix():
+    """A valid ~20m fix received within 5 s must not be overwritten by a >2x worse ~120m fix."""
+    import tempfile
+
+    tmp_dir = tempfile.mkdtemp(prefix="gps_quality_")
+    try:
+        q_file = os.path.join(tmp_dir, "latest_gps.json")
+        now_t = time.time()
+        good_pkt = parse_gps_payload({
+            "location": {
+                "timestamp": datetime.fromtimestamp(now_t - 0.5, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "coords": {"latitude": 13.3224522, "longitude": 77.1466293, "accuracy": 18.0},
+            }
+        })
+        assert save_latest_gps(good_pkt, filename=q_file) is True
+
+        # Worse (> 2x: 120m > 2*18m) arriving within 5s must be rejected on disk and in RouteOptimizer
+        bad_pkt = parse_gps_payload({
+            "location": {
+                "timestamp": datetime.fromtimestamp(now_t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "coords": {"latitude": 13.3250, "longitude": 77.1490, "accuracy": 120.0},
+            }
+        })
+        assert save_latest_gps(bad_pkt, filename=q_file) is False
+
+        stored = get_current_location(filename=q_file)
+        assert stored is not None and abs(stored.accuracy - 18.0) < 1e-6
+        best = get_best_recent_location(filename=q_file)
+        assert best is not None and abs(best.accuracy - 18.0) < 1e-6
+
+        ro = RouteOptimizer(osm_file=None)
+        assert ro.validate_gps_fix(stored, for_start=False)[0] is True
+        bad_loc = LocationResult(bad_pkt, age=0.5)
+        assert ro.validate_gps_fix(bad_loc, for_start=False)[0] is False
+        chosen = ro.select_best_recent_fix(bad_loc, for_start=False)
+        assert abs(chosen.accuracy - 18.0) < 1e-6
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     print("=== RUNNING GPS RECEIVER TEST SUITE ===")
     test_missing_file()
@@ -306,4 +347,5 @@ if __name__ == "__main__":
     test_startup_helpers()
     test_future_dated_fix_rejected_and_cleared_on_startup()
     test_ensure_gps_receiver_reuses_existing_port()
+    test_good_fix_not_overwritten_by_worse_fix()
     print("\n=== ALL GPS RECEIVER TESTS PASSED SUCCESSFULLY! ===")

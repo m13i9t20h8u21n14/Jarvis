@@ -8,8 +8,16 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
 import time
 
+from collections import deque
+
 GPS_FILENAME = "latest_gps.json"
 MAX_FUTURE_SKEW_SEC = 5.0
+RECENT_GOOD_FIX_WINDOW_SEC = 5.0
+WORSE_ACCURACY_MULTIPLIER = 2.0
+DEFAULT_GOOD_ACC_LIMIT_M = 30.0
+
+_RECENT_FIXES_LOCK = threading.Lock()
+_RECENT_FIXES_BY_FILE = {}
 
 def get_lan_ips():
     """Returns a list of local non-loopback IPv4 addresses."""
@@ -170,16 +178,23 @@ def sanitize_gps_file(filename=GPS_FILENAME, max_future_sec=MAX_FUTURE_SKEW_SEC)
     return False
 
 
-def save_latest_gps(data, filename=GPS_FILENAME):
+def save_latest_gps(data, filename=GPS_FILENAME, max_accuracy_m=DEFAULT_GOOD_ACC_LIMIT_M):
     """
     Writes GPS data atomically using a temporary file and os.replace.
-    Rejects future-dated fixes (> MAX_FUTURE_SKEW_SEC ahead of laptop clock) and ignores
-    out-of-order fixes older than a valid stored fix. Returns True if saved.
+    Rejects future-dated fixes (> MAX_FUTURE_SKEW_SEC ahead of laptop clock), ignores
+    out-of-order fixes older than a valid stored fix, and refuses to overwrite a valid
+    fix received within the last 5 s with a fix > 2x worse in accuracy. Returns True if saved.
     """
     now = time.time()
     new_ts = _effective_fix_timestamp(data)
     if new_ts is not None and (float(new_ts) - now) > MAX_FUTURE_SKEW_SEC:
         return False
+
+    new_acc = data.get("accuracy")
+    try:
+        new_acc_f = float(new_acc) if new_acc is not None else None
+    except (ValueError, TypeError):
+        new_acc_f = None
 
     if os.path.exists(filename):
         try:
@@ -193,8 +208,29 @@ def save_latest_gps(data, filename=GPS_FILENAME):
                 and float(new_ts) < float(existing_ts)
             ):
                 return False
+
+            # Preserve a recent good fix (within last 5s) instead of overwriting with > 2x worse accuracy
+            ex_acc = existing.get("accuracy")
+            ex_recv = existing.get("received_at")
+            if ex_acc is not None:
+                ex_acc_f = float(ex_acc)
+                recv_ref = float(ex_recv) if ex_recv is not None else (float(existing_ts) if existing_ts is not None else None)
+                ts_age = (now - float(existing_ts)) if existing_ts is not None else 0.0
+                recv_age = (now - recv_ref) if recv_ref is not None else ts_age
+                is_recent_good = (
+                    ex_acc_f <= float(max_accuracy_m)
+                    and 0.0 <= recv_age <= RECENT_GOOD_FIX_WINDOW_SEC
+                    and -MAX_FUTURE_SKEW_SEC <= ts_age <= 10.0
+                )
+                if is_recent_good and (new_acc_f is None or new_acc_f > (WORSE_ACCURACY_MULTIPLIER * ex_acc_f)):
+                    return False
         except Exception:
             pass
+
+    key = os.path.abspath(filename)
+    with _RECENT_FIXES_LOCK:
+        hist = _RECENT_FIXES_BY_FILE.setdefault(key, deque(maxlen=12))
+        hist.append((now, dict(data)))
 
     dir_name = os.path.dirname(os.path.abspath(filename))
     tmp_path = os.path.join(dir_name, f".{os.path.basename(filename)}.{os.getpid()}_{time.time_ns()}.tmp")
@@ -227,6 +263,9 @@ def get_current_location(filename=GPS_FILENAME, max_age=None):
     Returns None if missing or older than max_age.
     """
     if not os.path.exists(filename):
+        key = os.path.abspath(filename)
+        with _RECENT_FIXES_LOCK:
+            _RECENT_FIXES_BY_FILE.pop(key, None)
         return None
     try:
         with open(filename, "r", encoding="utf-8") as f:
@@ -251,6 +290,61 @@ def get_current_location(filename=GPS_FILENAME, max_age=None):
         return LocationResult(data, age)
     except Exception:
         return None
+
+
+def get_best_recent_location(
+    filename=GPS_FILENAME,
+    max_age=10.0,
+    max_accuracy_m=DEFAULT_GOOD_ACC_LIMIT_M,
+    window_sec=RECENT_GOOD_FIX_WINDOW_SEC,
+):
+    """
+    Return the best-accuracy valid fix received within `window_sec` (default 5 s),
+    falling back to `get_current_location()` if no recent history entry qualifies.
+    """
+    cur = get_current_location(filename=filename, max_age=max_age)
+    key = os.path.abspath(filename)
+    now = time.time()
+    candidates = []
+
+    with _RECENT_FIXES_LOCK:
+        hist = list(_RECENT_FIXES_BY_FILE.get(key, ()))
+
+    for obs_t, raw in hist:
+        if (now - obs_t) > float(window_sec):
+            continue
+        ref_ts = _effective_fix_timestamp(raw)
+        if ref_ts is None:
+            continue
+        raw_age = now - float(ref_ts)
+        if raw_age < -MAX_FUTURE_SKEW_SEC:
+            continue
+        age = max(0.0, raw_age)
+        if max_age is not None and age > float(max_age):
+            continue
+        acc = raw.get("accuracy")
+        if acc is None:
+            continue
+        acc_f = float(acc)
+        if acc_f > float(max_accuracy_m):
+            continue
+        item = dict(raw)
+        item["age"] = age
+        candidates.append((acc_f, -float(ref_ts), LocationResult(item, age)))
+
+    if cur is not None and cur.accuracy is not None:
+        try:
+            cur_acc = float(cur.accuracy)
+            if cur_acc <= float(max_accuracy_m):
+                cur_ts = _effective_fix_timestamp(cur.fix) or now
+                candidates.append((cur_acc, -float(cur_ts), cur))
+        except (ValueError, TypeError):
+            pass
+
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        return candidates[0][2]
+    return cur
 
 def _extract_param(params, *keys):
     """Extracts a value from a dict (which may hold scalars or lists from parse_qs)."""
@@ -395,7 +489,7 @@ class GPSHandler(BaseHTTPRequestHandler):
                 print(f"[GPS Receiver] POST fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
                 self._send_json_response(200, {"status": "success", "method": "POST", "received": payload})
             else:
-                print(f"[GPS Receiver] Ignored out-of-order POST fix (phone_time={payload.get('phone_time')})")
+                print(f"[GPS Receiver] Ignored degraded/out-of-order POST fix (acc={payload.get('accuracy')}m, phone_time={payload.get('phone_time')})")
                 self._send_json_response(200, {"status": "ignored", "reason": "out_of_order", "method": "POST", "received": payload})
         else:
             preview = post_data[:200].decode('utf-8', errors='replace')

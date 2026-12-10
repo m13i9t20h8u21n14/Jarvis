@@ -579,6 +579,87 @@ def test_buffered_stale_and_out_of_order_burst():
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_pending_route_starts_on_first_good_fix_and_times_out():
+    """
+    1) Route requested without a valid GPS fix says 'Waiting for GPS.' once, stays pending up
+       to 60 s, and auto-starts when the first valid <= 30 m fix arrives.
+    2) If 60 s pass without a valid fix, it times out with 'GPS signal too weak. Move to open sky and try again.'
+    """
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    mg_lat, mg_lon = ro.main_gate
+    for NavCls in (TurnByTurnNavigator, CoreTurnByTurnNavigator):
+        tmp_dir = tempfile.mkdtemp(prefix="nav_pending_")
+        try:
+            nav = NavCls(
+                ro,
+                destinations_path=str(PROJECT_ROOT / "destinations.json"),
+                log_path=os.path.join(tmp_dir, "nav_log.csv"),
+                unmatched_log_path=os.path.join(tmp_dir, "unmatched.csv"),
+            )
+            # Case A: request with no fix (then poor 50m fix), then first good 28m fix at t+15s
+            handled, msgs = nav.handle_command("take me to dining hall", loc=None, now=100.0)
+            assert handled and msgs == ["Waiting for GPS."]
+            assert not nav.active and nav.pending_route is not None
+
+            poor_fix = make_fix(mg_lat, mg_lon, t_sec=0, speed=0.0, bearing=0.0)
+            poor_fix[0]["accuracy"] = 50.0
+            assert nav.update(poor_fix, now=110.0) == []
+            assert not nav.active and nav.pending_route is not None
+
+            good_start = make_fix(mg_lat, mg_lon, t_sec=0, speed=0.0, bearing=86.0)
+            good_start[0]["accuracy"] = 28.0  # <= 30 m start limit (even though > 25 m turn limit)
+            evs = nav.update(good_start, now=115.0)
+            assert nav.active and nav.pending_route is None
+            assert len(evs) == 1 and evs[0][0] == "start" and evs[0][1].startswith("Dining Hall.")
+            nav.stop()
+
+            # Case B: 60 s timeout with no valid fix
+            handled2, msgs2 = nav.handle_command("take me to dining hall", loc=None, now=200.0)
+            assert handled2 and msgs2 == ["Waiting for GPS."] and nav.pending_route is not None
+            assert nav.update(None, now=259.0) == [] and nav.pending_route is not None
+            timeout_evs = nav.update(None, now=260.0)
+            assert timeout_evs == [("instruction", "GPS signal too weak. Move to open sky and try again.", False)]
+            assert not nav.active and nav.pending_route is None
+        finally:
+            nav.stop()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_geofence_distance_message_and_accuracy_limits():
+    """Outside geofence announces approximate distance; start allows 30 m and turn cues require <= 25 m."""
+    import config_manager
+
+    cfg = config_manager.load_config(str(PROJECT_ROOT / "config.json"))
+    assert cfg.get("gps_max_accuracy_m") == 25.0
+    assert cfg.get("gps_start_max_accuracy_m") == 30.0
+
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    tmp_dir = tempfile.mkdtemp(prefix="nav_geofence_dist_")
+    try:
+        nav = TurnByTurnNavigator(
+            ro,
+            destinations_path=str(PROJECT_ROOT / "destinations.json"),
+            log_path=os.path.join(tmp_dir, "nav_log.csv"),
+            unmatched_log_path=os.path.join(tmp_dir, "unmatched.csv"),
+        )
+        # 50 m outside boundary around Tumkur Railway Station (~4 km) -> distance message
+        out_loc = make_fix(13.3323, 77.1084, t_sec=0)
+        handled, msgs = nav.handle_command("take me to dining hall", loc=out_loc, now=0.0)
+        assert handled and not nav.active
+        assert msgs[0].startswith("You are about ") and msgs[0].endswith("metres outside Siddaganga Mutt."), msgs
+
+        # Reset recent 5m fix from out_loc before testing standalone 28m start accuracy threshold
+        ro.stop_navigation()
+        mg_lat, mg_lon = ro.main_gate
+        fix_28m = make_fix(mg_lat, mg_lon, t_sec=0)
+        fix_28m[0]["accuracy"] = 28.0
+        assert ro.validate_gps_fix(fix_28m, for_start=True)[0] is True
+        assert ro.validate_gps_fix(fix_28m, for_start=False)[0] is False
+    finally:
+        nav.stop()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_commands_aliases_and_disambiguation()
     test_manoeuvre_classification_and_heading_and_stationary()
@@ -589,4 +670,6 @@ if __name__ == "__main__":
     test_route_length_consistency_last_leg_and_arrival()
     test_gadduge_fuzzy_match_specific_vs_ambiguous()
     test_buffered_stale_and_out_of_order_burst()
+    test_pending_route_starts_on_first_good_fix_and_times_out()
+    test_geofence_distance_message_and_accuracy_limits()
     print("\nALL TURN-BY-TURN NAVIGATION TESTS PASSED!")

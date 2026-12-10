@@ -217,7 +217,8 @@ def run_all_scenarios():
         except OSError:
             pass
 
-    server = start_gps_server(port=8081, filename=GPS_FILENAME, print_urls=False)
+    server = start_gps_server(port=0, filename=GPS_FILENAME, print_urls=False)
+    test_port = server.server_address[1]
     ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
     log_path = os.path.join("logs", "nav_log.csv")
     nav = TurnByTurnNavigator(
@@ -244,7 +245,7 @@ def run_all_scenarios():
             ("take me to kalyani", "Kalyani"),
         ]):
             print(f"\n-- happy_path ({q_name}) --")
-            details, cues, hits, misses, _, _ = run_walk_scenario(ro, nav, cmd, q_name, scenario="happy_path", fast=True, seed=10 + idx)
+            details, cues, hits, misses, _, _ = run_walk_scenario(ro, nav, cmd, q_name, scenario="happy_path", fast=True, seed=10 + idx, port=test_port)
             all_tts_hits.extend(hits)
             all_tts_misses.extend(misses)
             if idx == 1:
@@ -278,7 +279,7 @@ def run_all_scenarios():
 
         # 2. off_route
         print("\n=== Scenario 2: off_route ===")
-        _det, cues2, h2, m2, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="off_route", fast=True, seed=21)
+        _det, cues2, h2, m2, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="off_route", fast=True, seed=21, port=test_port)
         all_tts_hits.extend(h2)
         all_tts_misses.extend(m2)
         recalc_count = sum(1 for c in cues2 if c["ev_type"] == "recalculating")
@@ -288,7 +289,7 @@ def run_all_scenarios():
 
         # 3. gps_jitter
         print("\n=== Scenario 3: gps_jitter ===")
-        _det, cues3, h3, m3, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="gps_jitter", noise_m=15.0, fast=True, seed=31)
+        _det, cues3, h3, m3, _, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="gps_jitter", noise_m=15.0, fast=True, seed=31, port=test_port)
         all_tts_hits.extend(h3)
         all_tts_misses.extend(m3)
         recalcs3 = sum(1 for c in cues3 if c["ev_type"] == "recalculating")
@@ -298,7 +299,7 @@ def run_all_scenarios():
 
         # 4. geofence_exit
         print("\n=== Scenario 4: geofence_exit ===")
-        _det, cues4, h4, m4, stayed_active_under_3, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="geofence_exit", fast=True, seed=41)
+        _det, cues4, h4, m4, stayed_active_under_3, _ = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="geofence_exit", fast=True, seed=41, port=test_port)
         all_tts_hits.extend(h4)
         all_tts_misses.extend(m4)
         left_msg = any("left Siddaganga Mutt" in c["text"] for c in cues4)
@@ -307,7 +308,7 @@ def run_all_scenarios():
 
         # 5. gps_dropout
         print("\n=== Scenario 5: gps_dropout ===")
-        _det, cues5, h5, m5, _, dcheck = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="gps_dropout", fast=True, seed=51)
+        _det, cues5, h5, m5, _, dcheck = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="gps_dropout", fast=True, seed=51, port=test_port)
         all_tts_hits.extend(h5)
         all_tts_misses.extend(m5)
         arrived5 = any(c["ev_type"] == "arrival" for c in cues5)
@@ -324,7 +325,7 @@ def run_all_scenarios():
                 pass
         mg_lat, mg_lon = ro.main_gate
         post_traccar_fix(
-            "http://127.0.0.1:8081",
+            f"http://127.0.0.1:{test_port}",
             mg_lat,
             mg_lon,
             8.0,
@@ -366,7 +367,7 @@ def run_all_scenarios():
         # 7. tts_cache (moved check later? No — also run scenarios 8-12 and include their TTS hits/misses!)
         # 8. buffered_burst
         print("\n=== Scenario 8: buffered_burst ===")
-        _det8, cues8, h8, m8, _, chk8 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="buffered_burst", fast=True, seed=81)
+        _det8, cues8, h8, m8, _, chk8 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="buffered_burst", fast=True, seed=81, port=test_port)
         all_tts_hits.extend(h8)
         all_tts_misses.extend(m8)
         arrived8 = any(c["ev_type"] == "arrival" for c in cues8)
@@ -375,7 +376,7 @@ def run_all_scenarios():
 
         # 9. usb_reconnect
         print("\n=== Scenario 9: usb_reconnect ===")
-        _det9, cues9, h9, m9, _, chk9 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="usb_reconnect", fast=True, seed=91)
+        _det9, cues9, h9, m9, _, chk9 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="usb_reconnect", fast=True, seed=91, port=test_port)
         all_tts_hits.extend(h9)
         all_tts_misses.extend(m9)
         arrived9 = any(c["ev_type"] == "arrival" for c in cues9)
@@ -395,7 +396,7 @@ def run_all_scenarios():
 
         # 10. future_fix
         print("\n=== Scenario 10: future_fix ===")
-        _det10, cues10, h10, m10, _, chk10 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="future_fix", fast=True, seed=101)
+        _det10, cues10, h10, m10, _, chk10 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="future_fix", fast=True, seed=101, port=test_port)
         all_tts_hits.extend(h10)
         all_tts_misses.extend(m10)
         arrived10 = any(c["ev_type"] == "arrival" for c in cues10)
@@ -412,11 +413,11 @@ def run_all_scenarios():
             delta_s = check_phone_clock_skew("adb.exe", "SIM", max_skew_sec=5.0)
         skew_out = skew_buf.getvalue().strip()
         print(f"  {skew_out}")
-        _det11, cues11, h11, m11, _, chk11 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="clock_skew", fast=True, seed=111)
+        _det11, cues11, h11, m11, _, chk11 = run_walk_scenario(ro, nav, "take me to dining hall", "Dining Hall", scenario="clock_skew", fast=True, seed=111, port=test_port)
         all_tts_hits.extend(h11)
         all_tts_misses.extend(m11)
         warned_skew = (delta_s is not None and abs(delta_s) > 5.0 and "WARNING" in skew_out)
-        rejected_skew = bool(chk11["start_errors"]) and all(m == "Waiting for location." for m in chk11["start_errors"]) and (not nav.active)
+        rejected_skew = bool(chk11["start_errors"]) and all(m in ("Waiting for location.", "Waiting for GPS.") for m in chk11["start_errors"]) and (not nav.active)
         ok11 = warned_skew and rejected_skew
         results.append(("11. clock_skew", "PASS" if ok11 else "FAIL", f"delta={delta_s:.1f}s warned={warned_skew}, nav_reply={chk11['start_errors'][:1]}"))
 
