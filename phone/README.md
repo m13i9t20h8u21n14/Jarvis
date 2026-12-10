@@ -74,3 +74,29 @@ Say **`"Jarvis"`** (wait for the beep), then speak one of the verified phrases b
 | **Rice Mill** | `take me to rice mill` |
 | **Kalyani** *(always confirms yes/no)* | `take me to galliani`, `take me to pond`, `take me to water tank` |
 | **Main Gate** | `take me to main gate` |
+
+---
+
+## Virtual Walk Tester (Desk Navigation with Live Audio)
+
+Test turn-by-turn navigation from your desk through the real GPS receiver, `TurnByTurnNavigator`, `tts_cache/` audio, and alignment beeps (no phone GPS or camera/YOLO needed):
+
+```powershell
+# Default: start at Main Gate, keyboard heading (arrows)
+python tools/virtual_walk.py
+
+# Test phone compass orientation by turning in your chair (IP Webcam sensors enabled)
+python tools/virtual_walk.py --heading phone --camera http://192.0.0.4:8080/video
+
+# Start from another building/coordinate and add 3 m GPS jitter
+python tools/virtual_walk.py --start "Dining Hall" --noise-m 3
+```
+
+### Controls & Commands
+
+- **Map window focused:**
+  - `Up` or `W` — take one `0.75 m` step forward; **hold** to walk at `1.2 m/s`.
+  - `Left` / `Right` (or `A` / `D`) — rotate heading by `15°` (only in `--heading keyboard` mode).
+  - `Q` or `Esc` — quit.
+- **Commands:** type in the terminal (`take me to library`, `where am i`, `how far`, `yes`, `no`, `stop navigation`, `list places`, `quit`) **or** speak `"Jarvis"` + command over your mic/headset (`--no-mic` disables mic input).
+- **No-camera mode for full `assistant.py`:** `python assistant.py --no-camera` runs real voice + GPS navigation without camera/YOLO/depth models.

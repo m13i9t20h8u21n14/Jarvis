@@ -29,7 +29,7 @@ from voice_engine import (
 )
 from compass_heading import HeadingProvider
 try:
-    from tools.adb_gps_bridge import find_adb_path
+    from tools.adb_gps_bridge import resolve_adb_path as find_adb_path
 except ImportError:
     find_adb_path = lambda: "adb"
 from gps_receiver import (
@@ -80,6 +80,7 @@ def parse_args(argv=None):
     parser.add_argument("--wake-model", type=str, default=None, help="Custom openWakeWord .onnx/.tflite model path (overrides config.json wake_model_path)")
     parser.add_argument("--nav-only", dest="nav_only", action="store_true", default=None, help="Navigation-only mode (disable Gemini & 8s follow-up; keep obstacle alerts + Vosk grammar)")
     parser.add_argument("--no-nav-only", dest="nav_only", action="store_false", help="Enable full Gemini + follow-up mode (overrides nav_only in config.json)")
+    parser.add_argument("--no-camera", dest="no_camera", action="store_true", default=False, help="Skip camera, YOLO, and depth models (GPS + voice + TTS navigation only)")
     parser.add_argument("--debug-wake", dest="debug_wake", action="store_true", default=False, help="Print live wake diagnostics and speech-end-to-wake delay")
     args, _unknown = parser.parse_known_args(argv)
     return args
@@ -1529,37 +1530,48 @@ def main():
     global quit_flag, question_queue, APP_CONFIG, DEBUG_DEPTH, DEBUG_STAIRS, last_hazard_spoken_time
 
     args = parse_args()
-    show_window = resolve_show_window(args, APP_CONFIG)
+    no_camera = bool(getattr(args, "no_camera", False))
+    show_window = False if no_camera else resolve_show_window(args, APP_CONFIG)
     active_nav_only = resolve_nav_only(args, APP_CONFIG)
     use_cuda_half = torch.cuda.is_available()
-    
-    speak("Initializing protocols, sir. Please wait while I load the 3D vision systems. This may take a moment.", allow_network=False)
-    
-    print("Loading 3D Depth Engine...")
+
     active_mode = get_active_mode(APP_CONFIG)
     active_profile = get_active_profile(APP_CONFIG, active_mode)
-    try:
+    if no_camera:
+        print("[No-Camera Mode] Skipping camera, YOLO, and 3D depth models.")
         dist_engine = DistanceEngine(APP_CONFIG, mode=active_mode)
-        free_space_engine = FreeSpaceEngine(dist_engine, APP_CONFIG, mode=active_mode)
-        depth_estimator = DepthEstimator(APP_CONFIG, active_mode=active_mode)
-        stair_detector = StairDetector(APP_CONFIG, mode=active_mode)
-    except Exception as e:
-        print(f"Warning: Could not load 3D Depth Engine. {e}")
-        dist_engine = DistanceEngine(APP_CONFIG, mode=active_mode)
-        depth_estimator = None
         free_space_engine = None
+        depth_estimator = None
         stair_detector = None
-        
-    print("Loading Standard YOLO model...")
-    yolo_model = YOLO('yolov8n.pt')
-    print("Loading Custom Navigation model...")
-    try:
-        nav_model = YOLO('runs/detect/train-6/weights/best.pt')
-        class_names = build_nav_class_names(nav_model.names)
-    except Exception as e:
-        print(f"Warning: Could not load custom navigation model. {e}")
+        yolo_model = None
         nav_model = None
         class_names = {}
+    else:
+        speak("Initializing protocols, sir. Please wait while I load the 3D vision systems. This may take a moment.", allow_network=False)
+
+        print("Loading 3D Depth Engine...")
+        try:
+            dist_engine = DistanceEngine(APP_CONFIG, mode=active_mode)
+            free_space_engine = FreeSpaceEngine(dist_engine, APP_CONFIG, mode=active_mode)
+            depth_estimator = DepthEstimator(APP_CONFIG, active_mode=active_mode)
+            stair_detector = StairDetector(APP_CONFIG, mode=active_mode)
+        except Exception as e:
+            print(f"Warning: Could not load 3D Depth Engine. {e}")
+            dist_engine = DistanceEngine(APP_CONFIG, mode=active_mode)
+            depth_estimator = None
+            free_space_engine = None
+            stair_detector = None
+
+        print("Loading Standard YOLO model...")
+        yolo_model = YOLO('yolov8n.pt')
+        print("Loading Custom Navigation model...")
+        try:
+            nav_model = YOLO('runs/detect/train-6/weights/best.pt')
+            class_names = build_nav_class_names(nav_model.names)
+        except Exception as e:
+            print(f"Warning: Could not load custom navigation model. {e}")
+            nav_model = None
+            class_names = {}
 
     # Pre-generate fixed alert vocabulary audio cache & listening/warning beeps before starting live scan
     ensure_listening_beep_file(TTS_CACHE_DIR)
@@ -1603,11 +1615,14 @@ def main():
     heading_provider.probe_startup_source()
     heading_provider.start()
 
-    cap = connect_camera_with_retry(camera_url, width=640, height=480)
-    if cap is None:
-        heading_provider.stop()
-        speak("Error, sir. I am unable to access the phone camera feed at that IP address.")
-        return
+    if no_camera:
+        cap = None
+    else:
+        cap = connect_camera_with_retry(camera_url, width=640, height=480)
+        if cap is None:
+            heading_provider.stop()
+            speak("Error, sir. I am unable to access the phone camera feed at that IP address.")
+            return
 
     # Initialize Voice Engine (Vosk default; also supports porcupine, oww, and whisper fallback)
     wake_engine_cfg = getattr(args, "wake_engine", None) or get_wake_engine(APP_CONFIG)
@@ -1720,10 +1735,14 @@ def main():
     while not quit_flag:
         t_loop_start = time.perf_counter()
         t_stage = time.perf_counter()
-        ret, frame = cap.read()
-        t_capture = time.perf_counter() - t_stage
-        if not ret:
-            continue
+        if no_camera or cap is None:
+            ret, frame = False, None
+            t_capture = 0.0
+        else:
+            ret, frame = cap.read()
+            t_capture = time.perf_counter() - t_stage
+            if not ret:
+                continue
 
         # Turn-by-turn campus navigation & pending-GPS route start (paused during voice capture; hazards take priority)
         if (navigator.active or getattr(navigator, "pending_route", None) is not None) and not is_voice_listening():
@@ -1879,6 +1898,10 @@ def main():
                     last_warning_time = time.time()
                     continue
 
+                if frame is None:
+                    speak("Camera is disabled in no-camera mode.", allow_network=False)
+                    continue
+
                 # Save current frame
                 image_path = "temp_capture.jpg"
                 cv2.imwrite(image_path, frame)
@@ -1903,7 +1926,11 @@ def main():
                         voice_engine.open_confirmation_window()
                     elif not active_nav_only:
                         voice_engine.open_followup_window()
-            
+
+        if no_camera:
+            time.sleep(0.05)
+            continue
+
         # --- Navigation Mode ---
         run_depth_frame = (frame_count % 2 == 0)
 
@@ -2442,7 +2469,8 @@ def main():
             del object_history[oid]
 
     heading_provider.stop()
-    cap.release()
+    if cap is not None:
+        cap.release()
     if show_window:
         cv2.destroyAllWindows()
     speak("Shutting down. Goodbye, sir.", allow_network=False)
