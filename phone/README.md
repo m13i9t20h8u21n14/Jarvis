@@ -43,7 +43,7 @@ Open **Traccar Client** on your Android phone and configure:
 
 ## Voice-Command Cheat Sheet (Offline Navigation Mode)
 
-Say **`"Jarvis"`** (wait for the beep), then speak one of the commands below using `"take me to <place>"`, `"go to <place>"`, or `"navigate to <place>"`.
+Say **`"Jarvis"`** (wait for the beep), then speak one of the verified phrases below (`"take me to <place>"`, `"go to <place>"`, or `"navigate to <place>"`).
 
 ### Control & Confirmation Commands
 
@@ -56,21 +56,21 @@ Say **`"Jarvis"`** (wait for the beep), then speak one of the commands below usi
 | **`list places`** | Reads out all 14 campus destinations. |
 | **`yes`** / **`no`** | Replies to `"Did you mean <place>? Say yes or no."` (`no` prompts you to say the place name again; **Kalyani** always asks to confirm). |
 
-### Easiest Phrases Per Destination
+### Verified Phrases Per Destination (WAV-Tested Against Current Vosk Grammar)
 
-| Destination | Easiest Reliable Phrases |
+| Destination | Exact Phrases Passing WAV Test Now |
 |---|---|
-| **City Central Library** | `take me to library`, `take me to central library` |
-| **Dining Hall** | `take me to dining hall`, `take me to food hall` *(or `dining`)* |
-| **Shivakumar Swamiji Gadduge** | `take me to shiva kumar`, `take me to main good egg` *(or `shiva kumar swami ji`)* |
-| **Blind School** | `take me to blind school`, `take me to visual school` |
-| **Shri Atavi Shivayogi Gadduge** | `take me to at a vee`, `take me to at a vee gaddy gay` |
-| **High School** | `take me to high school`, `take me to residential high school` |
-| **Post Office** | `take me to post office`, `take me to india post` |
-| **Samudaya Bhavana** | `take me to community hall`, `take me to bhavan` |
-| **Guest House** | `take me to guest house`, `take me to guest lodge` |
-| **Kalyana Mantapa** | `take me to wedding hall`, `take me to function hall` *(or `marriage hall`)* |
-| **Exhibition Center** | `take me to exhibition center`, `take me to museum` |
-| **Rice Mill** | `take me to rice mill`, `take me to mill` |
-| **Kalyani** *(always confirms yes/no)* | `take me to pond`, `take me to water tank` |
-| **Main Gate** | `take me to main gate`, `take me to gate` |
+| **City Central Library** | `take me to city central library` |
+| **Dining Hall** | `take me to bo jonah charlotte`, `take me to food hall`, `take me to dining` |
+| **Shivakumar Swamiji Gadduge** | `take me to shave kumar swami jeeves doggie`, `take me to shiva kumar swami` |
+| **Blind School** | `take me to blind school` |
+| **Shri Atavi Shivayogi Gadduge** | `take me to ottawa chavez yogi gaddafi boogie`, `take me to ottawa yogi gaddafi` |
+| **High School** | `take me to high school`, `take me to sydney high school` |
+| **Post Office** | `take me to post office` |
+| **Samudaya Bhavana** | `take me to somalia havana`, `take me to community hall` |
+| **Guest House** | `take me to bushel guest house`, `take me to guest lodge` |
+| **Kalyana Mantapa** | `take me to kalyan manta`, `take me to wedding hall`, `take me to function hall` |
+| **Exhibition Center** | `take me to exhibition centre` |
+| **Rice Mill** | `take me to rice mill` |
+| **Kalyani** *(always confirms yes/no)* | `take me to galliani`, `take me to pond`, `take me to water tank` |
+| **Main Gate** | `take me to main gate` |

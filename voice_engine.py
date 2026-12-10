@@ -588,6 +588,52 @@ def play_listening_beep(cache_dir="tts_cache"):
         return False
 
 
+def ensure_critical_warning_beep_file(cache_dir="tts_cache"):
+    """Create a cached short, sharp double warning beep WAV inside tts_cache for critical capture alerts."""
+    os.makedirs(cache_dir, exist_ok=True)
+    beep_path = os.path.join(cache_dir, "critical_warning_beep.wav")
+    if os.path.exists(beep_path) and os.path.getsize(beep_path) > 0:
+        return beep_path
+
+    sr = 22050
+    dur1 = int(0.065 * sr)
+    gap = np.zeros(int(0.030 * sr), dtype=np.float32)
+    dur2 = int(0.075 * sr)
+    t1 = np.linspace(0, 0.065, dur1, endpoint=False)
+    t2 = np.linspace(0, 0.075, dur2, endpoint=False)
+    tone1 = 0.45 * np.hanning(dur1) * np.sin(2.0 * np.pi * 2200.0 * t1)
+    tone2 = 0.50 * np.hanning(dur2) * np.sin(2.0 * np.pi * 2600.0 * t2)
+    samples = np.concatenate([tone1, gap, tone2])
+    pcm = np.clip(samples * 32767.0, -32767, 32767).astype(np.int16)
+
+    with wave.open(beep_path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return beep_path
+
+
+def play_critical_warning_beep(cache_dir="tts_cache"):
+    """Play a short sharp warning beep (not speech) when critical alerts fire in stub-haptic mode."""
+    beep_path = ensure_critical_warning_beep_file(cache_dir=cache_dir)
+    try:
+        if pygame is not None and pygame.mixer.get_init():
+            snd = pygame.mixer.Sound(beep_path)
+            snd.play()
+            return True
+    except Exception:
+        pass
+
+    try:
+        import winsound
+        winsound.PlaySound(beep_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        return True
+    except Exception:
+        print("\a", end="", flush=True)
+        return False
+
+
 class VoiceEngine:
     def __init__(
         self,

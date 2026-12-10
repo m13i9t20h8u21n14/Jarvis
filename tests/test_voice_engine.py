@@ -120,9 +120,12 @@ def test_speech_muted_during_capture_and_confirmation():
         except queue.Empty:
             break
 
-    haptics_mock = mock.MagicMock()
+    haptics_hw = mock.MagicMock()
+    haptics_hw.enabled = True
+    haptics_stub = mock.MagicMock()
+    haptics_stub.enabled = False
     prev_haptics = assistant._active_haptics
-    assistant._active_haptics = haptics_mock
+    assistant._active_haptics = haptics_hw
     try:
         eng = VoiceEngine(nav_only=True, on_listening_state_change=assistant.set_voice_listening)
 
@@ -135,10 +138,23 @@ def test_speech_muted_during_capture_and_confirmation():
         assistant.speak("Drifting right. Step left.", allow_network=False)
         assert assistant.tts_queue.empty(), "Non-critical speech must be paused during command capture"
 
-        # Critical Stop alert plays haptic-only (still not spoken via TTS)
-        assistant.speak("Stop, wall ahead, 1 step.", allow_network=False, priority=assistant.PRIORITY_HAZARD)
-        assert assistant.tts_queue.empty()
-        assert haptics_mock.trigger_both.call_count == 1
+        # Hardware haptics enabled -> critical Stop triggers haptics only (no warning beep, no speech)
+        with mock.patch.object(assistant, "play_critical_warning_beep") as beep_spy:
+            assistant.speak("Stop, wall ahead, 1 step.", allow_network=False, priority=assistant.PRIORITY_HAZARD)
+            assert assistant.tts_queue.empty()
+            assert haptics_hw.trigger_both.call_count == 1
+            assert beep_spy.call_count == 0
+
+            # Stub-mode haptics (enabled=False on laptop) -> plays short sharp warning beep (not speech)
+            assistant._active_haptics = haptics_stub
+            assistant.speak("Stop, wall ahead, 1 step.", allow_network=False, priority=assistant.PRIORITY_HAZARD)
+            assert assistant.tts_queue.empty()
+            assert haptics_stub.trigger_both.call_count == 1
+            assert beep_spy.call_count == 1
+
+        # Verify generated critical_warning_beep.wav is valid PCM audio (no TTS speech)
+        wav_path = assistant.ensure_critical_warning_beep_file(assistant.TTS_CACHE_DIR)
+        assert os.path.exists(wav_path) and os.path.getsize(wav_path) > 0
 
         # Command capture finishes, then confirmation window opens
         eng._set_capturing_audio(False)

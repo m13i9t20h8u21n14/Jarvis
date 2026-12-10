@@ -21,7 +21,9 @@ from itertools import count
 from voice_engine import (
     VoiceEngine,
     build_nav_command_grammar,
+    ensure_critical_warning_beep_file,
     ensure_listening_beep_file,
+    play_critical_warning_beep,
     resolve_wake_phrase,
 )
 from gps_receiver import (
@@ -545,6 +547,21 @@ def is_voice_listening():
     with _voice_listening_lock:
         return bool(_voice_listening_active)
 
+
+def _trigger_critical_haptic_or_beep(haptics_obj, cache_dir=TTS_CACHE_DIR):
+    """
+    Trigger both haptic motors for critical 'Stop' alerts during voice capture.
+    When haptics run in stub mode (e.g. on a laptop without RPi.GPIO), play a
+    short sharp warning beep instead of speech so the user is still warned.
+    """
+    if haptics_obj is not None:
+        try:
+            haptics_obj.trigger_both()
+        except Exception:
+            pass
+    if haptics_obj is None or not getattr(haptics_obj, "enabled", False):
+        play_critical_warning_beep(cache_dir=cache_dir)
+
 def get_tts_cache_path(phrase, cache_dir=TTS_CACHE_DIR):
     """Return a deterministic MP3 path for a normalized phrase in cache_dir."""
     norm = " ".join(str(phrase).strip().split())
@@ -1048,11 +1065,7 @@ def speak(text, allow_network=True, priority=PRIORITY_SYSTEM):
         )
         if is_critical_stop:
             print(f"[Haptic-Only (Listening)]: {full_norm}")
-            if _active_haptics is not None:
-                try:
-                    _active_haptics.trigger_both()
-                except Exception:
-                    pass
+            _trigger_critical_haptic_or_beep(_active_haptics)
         return
 
     print(f"\nJarvis: {full_norm}")
@@ -1491,8 +1504,9 @@ def main():
         nav_model = None
         class_names = {}
 
-    # Pre-generate fixed alert vocabulary audio cache & listening beep before starting live scan
+    # Pre-generate fixed alert vocabulary audio cache & listening/warning beeps before starting live scan
     ensure_listening_beep_file(TTS_CACHE_DIR)
+    ensure_critical_warning_beep_file(TTS_CACHE_DIR)
     pregenerate_tts_cache(build_alert_vocabulary(APP_CONFIG, class_names))
 
     # Start TTS loop thread early so camera retry & startup notices are spoken
@@ -2201,11 +2215,16 @@ def main():
 
         if alert_res["action"] == "hazard":
             msg = alert_res["msg"]
+            cmd_lower = nav_command.lower()
+            listening_stop_haptic = False
             if alert_res["preempt"]:
                 clear_tts_queue()
             if alert_res["haptic_only"]:
                 tag = "[Haptic-Only (Listening)]" if is_voice_listening() else "[Haptic-Only]"
                 print(f"{tag}: {msg}")
+                if is_voice_listening() and "stop" in cmd_lower:
+                    _trigger_critical_haptic_or_beep(haptics)
+                    listening_stop_haptic = True
             else:
                 speak(msg, allow_network=False, priority=PRIORITY_HAZARD)
                 last_hazard_spoken_time = time.time()
@@ -2213,12 +2232,11 @@ def main():
                 if highest_risk_score >= 70:
                     hazard_db.log_hazard(obstacle_type, display_score(highest_risk_score))
 
-            cmd_lower = nav_command.lower()
             if "left" in cmd_lower:
                 haptics.trigger_left()
             elif "right" in cmd_lower:
                 haptics.trigger_right()
-            elif "stop" in cmd_lower:
+            elif "stop" in cmd_lower and not listening_stop_haptic:
                 haptics.trigger_both()
 
             last_hazard_time = current_time
