@@ -164,6 +164,92 @@ def format_road_name(raw_name):
     return s
 
 
+def format_landmark_ref(spoken_name):
+    """Return natural spoken reference for landmarks/callouts (e.g. 'the KC Library', 'Kalyani')."""
+    s = " ".join(str(spoken_name or "").strip().split())
+    if not s:
+        return ""
+    low = s.lower()
+    if low == "kalyani":
+        return "Kalyani"
+    if low.startswith(("the ", "shri ", "sri ", "shivakumar", "siddaganga", "main ")):
+        return s
+    return f"the {s}"
+
+
+def collect_route_landmarks(destinations, route_optimizer=None):
+    """Build deduplicated list of named campus landmarks/places with (spoken_name, landmark_ref, lat, lon)."""
+    by_name = {}
+    for d in destinations or []:
+        lat, lon = d.get("lat"), d.get("lon")
+        name = str(d.get("spoken_name") or d.get("osm_name") or "").strip()
+        if name and lat is not None and lon is not None:
+            by_name[name.lower()] = {
+                "spoken_name": name,
+                "landmark_ref": format_landmark_ref(name),
+                "lat": float(lat),
+                "lon": float(lon),
+            }
+
+    ro_extra = {}
+    if route_optimizer is not None:
+        ro_extra.update(getattr(route_optimizer, "landmarks", {}) or {})
+        ro_extra.update(getattr(route_optimizer, "destinations", {}) or {})
+    for raw_k, info in ro_extra.items():
+        if not isinstance(info, dict):
+            continue
+        lat, lon = info.get("lat"), info.get("lon")
+        if lat is None or lon is None:
+            continue
+        sp = normalize_spoken_name(info.get("name") or raw_k)
+        key = sp.lower()
+        if key and key not in by_name:
+            dup = False
+            for d in destinations or []:
+                if str(d.get("osm_name") or "").strip().lower() == str(raw_k).strip().lower():
+                    dup = True
+                    break
+            if not dup:
+                by_name[key] = {
+                    "spoken_name": sp,
+                    "landmark_ref": format_landmark_ref(sp),
+                    "lat": float(lat),
+                    "lon": float(lon),
+                }
+    return list(by_name.values())
+
+
+def find_turn_landmark(turn_lat, turn_lon, turn_dist_m, route_line_proj, landmarks, exclude_names=(), max_dist_m=25.0):
+    """
+    Return the closest landmark dict within max_dist_m (25 m) of the turn point that lies
+    along the route corridor the user actually passes approaching the turn.
+    """
+    if turn_lat is None or turn_lon is None or route_line_proj is None or not landmarks:
+        return None
+    excluded = {str(x).strip().lower() for x in (exclude_names or ()) if str(x).strip()}
+    excluded.add("main gate")
+    best = None
+    best_dist = float("inf")
+    for lm in landmarks:
+        name_low = str(lm.get("spoken_name") or "").strip().lower()
+        if not name_low or name_low in excluded:
+            continue
+        d_turn = haversine_m(float(turn_lat), float(turn_lon), float(lm["lat"]), float(lm["lon"]))
+        if d_turn > float(max_dist_m):
+            continue
+        xt_m, lm_prog_m = route_line_proj.project(float(lm["lat"]), float(lm["lon"]))
+        if xt_m > float(max_dist_m):
+            continue
+        if lm_prog_m < 5.0:
+            continue
+        if not ((float(turn_dist_m) - float(max_dist_m)) <= lm_prog_m <= (float(turn_dist_m) + 5.0)):
+            continue
+        if d_turn < best_dist:
+            best_dist = d_turn
+            best = lm
+    return best
+
+
 def classify_manoeuvre(delta_deg):
     """
     Classify bearing change delta_deg in [-180, 180]:
@@ -174,6 +260,98 @@ def classify_manoeuvre(delta_deg):
     if abs(delta_deg) > 150.0:
         return "make a U-turn"
     return "turn right" if delta_deg > 0 else "turn left"
+
+
+def build_turn_events_from_segments(segments, min_turn_deg=30.0, min_turn_gap_m=10.0):
+    """
+    Build cleaned turn events from route segments:
+      - Never announce turns strictly below min_turn_deg (30 deg).
+      - Merge consecutive small bends (< 30 deg each) into one turn if cumulative delta >= 30 deg.
+      - Merge consecutive turns closer than min_turn_gap_m (10 m) into one cumulative turn
+        (and drop if net turn angle ends up < 30 deg).
+    """
+    if not segments or len(segments) < 2:
+        return []
+
+    raw_events = []
+    cum_dist = 0.0
+    bend_start_brg = None
+    bend_anchor = None
+
+    def _make_ev(node_idx, dist_m, b_in, b_out, coords, onto_name):
+        delta = signed_angle_diff_deg(b_out, b_in)
+        if abs(delta) < float(min_turn_deg):
+            return None
+        manoeuvre = classify_manoeuvre(delta)
+        if manoeuvre is None:
+            return None
+        action = f"{manoeuvre} onto {onto_name}" if onto_name else manoeuvre
+        action_cap = action[0].upper() + action[1:]
+        return {
+            "node_idx": node_idx,
+            "dist_m": float(dist_m),
+            "lat": float(coords[0]) if coords else None,
+            "lon": float(coords[1]) if coords else None,
+            "entry_bearing": float(b_in),
+            "target_bearing": float(b_out),
+            "clock_hour": bearing_to_clock(b_in, b_out),
+            "manoeuvre": manoeuvre,
+            "onto_name": onto_name,
+            "landmark_ref": None,
+            "action": action,
+            "action_cap": action_cap,
+            "warned_20": False,
+            "warned_now": False,
+        }
+
+    for i in range(len(segments) - 1):
+        seg_in = segments[i]
+        seg_out = segments[i + 1]
+        cum_dist += float(seg_in["length_m"])
+        b_in = float(seg_in.get("exit_bearing", seg_in["bearing"]))
+        b_out = float(seg_out.get("entry_bearing", seg_out["bearing"]))
+        onto_name = format_road_name(seg_out.get("name"))
+        coords = seg_out.get("from_coords") or seg_in.get("to_coords")
+        local_delta = signed_angle_diff_deg(b_out, b_in)
+
+        if abs(local_delta) < float(min_turn_deg):
+            if bend_start_brg is None:
+                bend_start_brg = b_in
+                bend_anchor = (i + 1, cum_dist, coords, onto_name)
+            cum_delta = signed_angle_diff_deg(b_out, bend_start_brg)
+            if abs(cum_delta) >= float(min_turn_deg):
+                n_idx, b_dist, b_coords, b_onto = bend_anchor
+                ev = _make_ev(n_idx, b_dist, bend_start_brg, b_out, b_coords, onto_name or b_onto)
+                if ev is not None:
+                    raw_events.append(ev)
+                bend_start_brg = None
+                bend_anchor = None
+            continue
+
+        bend_start_brg = None
+        bend_anchor = None
+        ev = _make_ev(i + 1, cum_dist, b_in, b_out, coords, onto_name)
+        if ev is not None:
+            raw_events.append(ev)
+
+    merged = []
+    for ev in raw_events:
+        if merged and (ev["dist_m"] - merged[-1]["dist_m"]) < float(min_turn_gap_m):
+            prev = merged.pop()
+            comb_onto = ev["onto_name"] or prev["onto_name"]
+            comb_ev = _make_ev(
+                prev["node_idx"],
+                prev["dist_m"],
+                prev["entry_bearing"],
+                ev["target_bearing"],
+                (prev["lat"], prev["lon"]) if prev["lat"] is not None else None,
+                comb_onto,
+            )
+            if comb_ev is not None:
+                merged.append(comb_ev)
+        else:
+            merged.append(ev)
+    return merged
 
 
 class PolylineProjector:
@@ -785,6 +963,11 @@ class TurnByTurnNavigator:
     RECALC_COOLDOWN_SEC = 10.0
     RECALC_WINDOW_SEC = 60.0
     MAX_RECALCS_IN_WINDOW = 3
+    MIN_TURN_ANGLE_DEG = 30.0
+    MIN_TURN_MERGE_GAP_M = 10.0
+    LANDMARK_TURN_RADIUS_M = 25.0
+    CALLOUT_RADIUS_M = 20.0
+    CALLOUT_COOLDOWN_SEC = 15.0
     NO_PATH_MSG = "I can't find a path from here. Move to the nearest road and try again."
 
     def __init__(
@@ -818,6 +1001,7 @@ class TurnByTurnNavigator:
         )
         self.now_turn_max_steps = self.turn_now_distance_m / self.step_length
         self.destinations = load_destinations(destinations_path, route_optimizer=self.ro)
+        self._callout_places = collect_route_landmarks(self.destinations, route_optimizer=self.ro)
         self.logger = NavLogger(log_path=log_path)
         self.unmatched_log_path = unmatched_log_path or DEFAULT_UNMATCHED_LOG_PATH
 
@@ -854,6 +1038,10 @@ class TurnByTurnNavigator:
         self.last_drift_cue_time = -999.0
         self.last_recalc_time = -999.0
         self.recalc_timestamps = []
+        self.beacon_enabled = True
+        self.callouts_enabled = True
+        self.announced_callouts = set()
+        self.last_callout_time = -999.0
 
     @staticmethod
     def _extract_fix(loc):
@@ -914,37 +1102,64 @@ class TurnByTurnNavigator:
         last_seg = segments[-1]
         return float(last_seg.get("bearing", last_seg.get("entry_bearing", 0.0)))
 
-    def _build_turn_events(self, route_details):
+    def _build_turn_events(self, route_details, dest=None):
         segments = route_details.get("segments", [])
-        events = []
-        cum_dist = 0.0
-        for i in range(len(segments) - 1):
-            seg_in = segments[i]
-            seg_out = segments[i + 1]
-            cum_dist += float(seg_in["length_m"])
-            b_in = seg_in.get("exit_bearing", seg_in["bearing"])
-            b_out = seg_out.get("entry_bearing", seg_out["bearing"])
-            delta = (b_out - b_in + 180.0) % 360.0 - 180.0
-            manoeuvre = classify_manoeuvre(delta)
-            if manoeuvre is None:
-                continue
-            onto_name = format_road_name(seg_out.get("name"))
-            action = f"{manoeuvre} onto {onto_name}" if onto_name else manoeuvre
-            action_cap = action[0].upper() + action[1:]
-            events.append({
-                "node_idx": i + 1,
-                "dist_m": cum_dist,
-                "entry_bearing": float(b_in),
-                "target_bearing": float(b_out),
-                "clock_hour": bearing_to_clock(b_in, b_out),
-                "manoeuvre": manoeuvre,
-                "onto_name": onto_name,
-                "action": action,
-                "action_cap": action_cap,
-                "warned_20": False,
-                "warned_now": False,
-            })
+        events = build_turn_events_from_segments(
+            segments,
+            min_turn_deg=self.MIN_TURN_ANGLE_DEG,
+            min_turn_gap_m=self.MIN_TURN_MERGE_GAP_M,
+        )
+        if self.route_line_proj is not None and events:
+            exclude = []
+            if dest and dest.get("spoken_name"):
+                exclude.append(dest["spoken_name"])
+            for ev in events:
+                lm = find_turn_landmark(
+                    ev.get("lat"),
+                    ev.get("lon"),
+                    ev.get("dist_m", 0.0),
+                    self.route_line_proj,
+                    self._callout_places,
+                    exclude_names=exclude,
+                    max_dist_m=self.LANDMARK_TURN_RADIUS_M,
+                )
+                if lm is not None:
+                    ev["landmark_ref"] = lm["landmark_ref"]
         return events
+
+    def get_beacon_target(self, lat=None, lon=None):
+        """
+        Return upcoming route waypoint {'lat', 'lon', 'dist_to_turn_m'} for the stereo audio beacon,
+        or None if navigation is inactive.
+        """
+        if not self.active or not self.route_details or self.route_line_proj is None:
+            return None
+        coords = self.route_line_proj.coords
+        cum_m = self.route_line_proj.seg_cum_m
+        if not coords:
+            return None
+        if lat is None or lon is None:
+            if self.anchor_pos is None:
+                return None
+            lat, lon = self.anchor_pos
+        _xt, prog_m = self.route_line_proj.project(float(lat), float(lon))
+
+        wp_lat, wp_lon = coords[-1]
+        for idx, pt in enumerate(coords):
+            if idx < len(cum_m) and cum_m[idx] >= prog_m + 6.0:
+                wp_lat, wp_lon = pt[0], pt[1]
+                break
+        if len(coords) >= 2 and haversine_m(float(lat), float(lon), float(wp_lat), float(wp_lon)) < 2.0:
+            wp_lat = float(self.route_details.get("target_lat", wp_lat))
+            wp_lon = float(self.route_details.get("target_lon", wp_lon))
+
+        next_ev = self.turn_events[self.next_turn_idx] if self.next_turn_idx < len(self.turn_events) else None
+        dist_to_turn_m = max(0.0, float(next_ev["dist_m"]) - prog_m) if next_ev is not None else None
+        return {
+            "lat": float(wp_lat),
+            "lon": float(wp_lon),
+            "dist_to_turn_m": dist_to_turn_m,
+        }
 
     def _plan_route(self, lat, lon, dest):
         details = self.ro.calculate_route_details(
@@ -970,7 +1185,7 @@ class TurnByTurnNavigator:
             if len(poly_pts) >= 2 and getattr(self.route_line_proj, "seg_cum_m", None)
             else float(details["road_distance_m"])
         )
-        self.turn_events = self._build_turn_events(details)
+        self.turn_events = self._build_turn_events(details, dest=dest)
         self.next_turn_idx = 0
         self.last_straight_m = 0.0
         self.last_leg_spoken = False
@@ -1088,6 +1303,8 @@ class TurnByTurnNavigator:
         self.heading_drift_since = None
         self.last_recalc_time = -999.0
         self.recalc_timestamps = []
+        self.announced_callouts = set()
+        self.last_callout_time = -999.0
 
     def _begin_route_or_confirm(self, match, loc, now, heard_text, voice_confidence, is_exact, heading=None):
         """
@@ -1191,6 +1408,23 @@ class TurnByTurnNavigator:
             self.logger.log("command", text, loc=loc)
             self.stop()
             msg = "Navigation stopped."
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
+
+        # 1b. Soundscape toggles: audio beacon & callouts
+        if re.search(r"\bbeacon\s+(on|off)\b", q):
+            turn_on = q.endswith("on") or "beacon on" in q
+            self.beacon_enabled = bool(turn_on)
+            msg = "Audio beacon on." if self.beacon_enabled else "Audio beacon off."
+            self.logger.log("command", text, loc=loc)
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
+
+        if re.search(r"\bcallouts\s+(on|off)\b", q):
+            turn_on = q.endswith("on") or "callouts on" in q
+            self.callouts_enabled = bool(turn_on)
+            msg = "Callouts on." if self.callouts_enabled else "Callouts off."
+            self.logger.log("command", text, loc=loc)
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
@@ -1591,7 +1825,11 @@ class TurnByTurnNavigator:
                     else next_ev["entry_bearing"]
                 )
                 clock_hr = bearing_to_clock(heading_ref, next_ev["target_bearing"])
-                msg = f"In {display_steps} {step_word}, {next_ev['action']}, {clock_hr} o'clock."
+                lm_ref = next_ev.get("landmark_ref")
+                if lm_ref:
+                    msg = f"In {display_steps} {step_word}, {next_ev['action']} after {lm_ref}, {clock_hr} o'clock."
+                else:
+                    msg = f"In {display_steps} {step_word}, {next_ev['action']}, {clock_hr} o'clock."
                 self.last_instruction = msg
                 self.pending_instruction = msg
                 self.last_nav_speak_time = now_ts
@@ -1642,6 +1880,61 @@ class TurnByTurnNavigator:
             self.last_nav_speak_time = now_ts
             self.logger.log("instruction", msg, loc=loc)
             return [("instruction", msg, True)]
+
+        # 10b. Place callouts within 20 m (once each, <= 1 per 15 s, never during turn window)
+        in_turn_window = (
+            next_ev is not None
+            and (-2.0 <= ((next_ev["dist_m"] - progress_m) / self.step_length) <= self.PRE_TURN_MAX_STEPS)
+        )
+        if (
+            self.callouts_enabled
+            and not self.awaiting_start_orientation
+            and self.awaiting_turn_alignment is None
+            and not in_turn_window
+            and (now_ts - self.last_callout_time) >= self.CALLOUT_COOLDOWN_SEC
+            and (now_ts - self.last_nav_speak_time) >= self.MIN_NAV_SPEECH_INTERVAL_SEC
+            and self._callout_places
+        ):
+            dest_low = str((self.current_dest or {}).get("spoken_name") or "").strip().lower()
+            heading_ref = (
+                self.current_heading
+                if self.current_heading is not None
+                else self._segment_bearing_at(progress_m)
+            )
+            best_place = None
+            best_dist = float("inf")
+            best_side = None
+            for pl in self._callout_places:
+                p_low = str(pl.get("spoken_name") or "").strip().lower()
+                if not p_low or p_low == dest_low or p_low in self.announced_callouts:
+                    continue
+                if p_low == "main gate" and progress_m < 10.0:
+                    continue
+                d_m = haversine_m(lat, lon, float(pl["lat"]), float(pl["lon"]))
+                if d_m > self.CALLOUT_RADIUS_M:
+                    continue
+                side = "ahead"
+                if heading_ref is not None:
+                    brg_pl = bearing_deg(lat, lon, float(pl["lat"]), float(pl["lon"]))
+                    rel = signed_angle_diff_deg(brg_pl, heading_ref)
+                    if abs(rel) > 150.0:
+                        continue
+                    if rel > 30.0:
+                        side = "on your right"
+                    elif rel < -30.0:
+                        side = "on your left"
+                if d_m < best_dist:
+                    best_dist = d_m
+                    best_place = pl
+                    best_side = side
+
+            if best_place is not None:
+                self.announced_callouts.add(best_place["spoken_name"].lower())
+                self.last_callout_time = now_ts
+                self.last_nav_speak_time = now_ts
+                c_msg = f"Passing {best_place['landmark_ref']} {best_side}."
+                self.logger.log("callout", c_msg, loc=loc)
+                return [("callout", c_msg, True)]
 
         # 11. Stationary timeout -> repeat current active guidance once after 20 s (never repeat "Starting.")
         if (

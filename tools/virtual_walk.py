@@ -36,6 +36,7 @@ import cv2
 import numpy as np
 
 import assistant
+from audio_beacon import AudioBeacon
 from compass_heading import HeadingProvider, sensors_url_from_camera_url
 from config_manager import (
     get_campus_files,
@@ -644,6 +645,7 @@ class VirtualWalkRunner:
         speak_fn=None,
         beep_fn=None,
         now_fn=None,
+        audio_beacon=None,
     ):
         self.ro = route_optimizer
         self.nav = navigator
@@ -660,6 +662,7 @@ class VirtualWalkRunner:
         self.speak_fn = speak_fn or (lambda msg: assistant.speak(msg, allow_network=False, priority=assistant.PRIORITY_NAV))
         self.beep_fn = beep_fn or (lambda: play_listening_beep(assistant.TTS_CACHE_DIR))
         self.now_fn = now_fn or time.monotonic
+        self.audio_beacon = audio_beacon
 
         self.calibration_start_fix = None
         self.last_waiting_gps_warning = 0.0
@@ -794,6 +797,26 @@ class VirtualWalkRunner:
                 self._emit_beep()
             elif nav_msg:
                 self._emit_speech(nav_msg)
+        if self.audio_beacon is not None:
+            if self.nav.active and getattr(self.nav, "beacon_enabled", True):
+                wp = self.nav.get_beacon_target(lat=self.state.lat, lon=self.state.lon)
+                if wp is not None:
+                    self.audio_beacon.update_state(
+                        active=True,
+                        enabled=True,
+                        user_heading=self.state.heading_deg,
+                        user_lat=self.state.lat,
+                        user_lon=self.state.lon,
+                        waypoint_lat=wp["lat"],
+                        waypoint_lon=wp["lon"],
+                        dist_to_turn_m=wp["dist_to_turn_m"],
+                        hazard_active=False,
+                        speaking=bool(assistant.is_speaking or not assistant.tts_queue.empty()),
+                    )
+                else:
+                    self.audio_beacon.update_state(active=False, enabled=getattr(self.nav, "beacon_enabled", True))
+            else:
+                self.audio_beacon.update_state(active=False, enabled=getattr(self.nav, "beacon_enabled", True))
         return events
 
 
@@ -965,6 +988,8 @@ def main(argv=None):
 
     threading.Thread(target=_stdin_reader, daemon=True).start()
 
+    audio_beacon = AudioBeacon()
+    audio_beacon.start()
     runner = VirtualWalkRunner(
         route_optimizer=ro,
         navigator=navigator,
@@ -974,6 +999,7 @@ def main(argv=None):
         nav_only=active_nav_only,
         heading_provider=heading_provider,
         voice_engine=voice_engine,
+        audio_beacon=audio_beacon,
     )
     renderer = MapRenderer(
         campus_graph_path=campus_files["graph_file"],
@@ -1073,6 +1099,7 @@ def main(argv=None):
     finally:
         assistant.quit_flag = True
         navigator.stop()
+        audio_beacon.stop()
         if voice_engine is not None:
             voice_engine.stop()
         if heading_provider is not None:

@@ -485,6 +485,14 @@ class RouteOptimizer:
                 pick = inside_gates[0]
             else:
                 pick = gate_candidates[0]
+                inside_nodes = [
+                    (float(d["y"]), float(d["x"]), self.haversine(pick[1], pick[2], float(d["y"]), float(d["x"])))
+                    for _nid, d in self.graph.nodes(data=True)
+                    if self.is_inside_start_geofence(float(d["y"]), float(d["x"]))
+                ]
+                if inside_nodes:
+                    inside_nodes.sort(key=lambda item: item[2])
+                    pick = (pick[0], inside_nodes[0][0], inside_nodes[0][1], pick[3])
             self.main_gate = (pick[1], pick[2])
 
         if self.main_gate is not None and "Main Gate" not in self.landmarks:

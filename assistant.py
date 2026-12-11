@@ -41,10 +41,11 @@ from gps_receiver import (
     get_lan_ips,
     start_gps_server,
 )
+from audio_beacon import AudioBeacon
 from risk_scoring import RiskScoringEngine
 from hazard_database import HazardDatabase
 from route_optimizer import RouteOptimizer, compute_calibrated_step_length
-from turn_by_turn import TurnByTurnNavigator, format_road_name
+from turn_by_turn import TurnByTurnNavigator, format_landmark_ref, format_road_name
 from turn_by_turn_core import (
     DEFAULT_UNMATCHED_LOG_PATH,
     NAV_STEP_VALUES,
@@ -709,6 +710,10 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         "Say list places to hear them.",
         "GPS connected.",
         "GPS not connected.",
+        "Audio beacon on.",
+        "Audio beacon off.",
+        "Callouts on.",
+        "Callouts off.",
     }
 
     for n in NAV_STEP_VALUES:
@@ -734,6 +739,12 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
             phrases.add(f"You have arrived at {building}.")
             phrases.add(f"{building} entrance.")
             phrases.add(f"{building} entrance is right in front of you.")
+        lm_ref = format_landmark_ref(building)
+        if lm_ref:
+            phrases.add(f"after {lm_ref}.")
+            phrases.add(f"Passing {lm_ref} on your left.")
+            phrases.add(f"Passing {lm_ref} on your right.")
+            phrases.add(f"Passing {lm_ref} ahead.")
     phrases.add("Say the place name again.")
 
     if spoken_dests:
@@ -807,10 +818,16 @@ def decompose_tts_fragments(sentence, cache_dir=TTS_CACHE_DIR):
             parts.append("From you.")
         return parts
 
-    # "In <N> steps, turn left/right/make a U-turn [onto <road>][, <H> o'clock]."
+    # "In <N> steps, turn left/right/make a U-turn [onto <road>] [after <landmark>][, <H> o'clock]."
+    tail_norm = norm
+    clock_part = None
+    m_clk = re.match(r"^(.+?),\s*(\d+)\s+o'clock\.?$", tail_norm, flags=re.IGNORECASE)
+    if m_clk:
+        tail_norm = m_clk.group(1).strip()
+        clock_part = f"{max(1, min(12, int(m_clk.group(2))))} o'clock."
     m = re.match(
-        r"^In\s+(\d+)\s+steps?,\s+(turn left|turn right|make a U-turn)(?:\s+onto\s+(.+?))?(?:,\s*(\d+)\s+o'clock)?\.?$",
-        norm,
+        r"^In\s+(\d+)\s+steps?,\s+(turn left|turn right|make a U-turn)(.*)$",
+        tail_norm.rstrip("."),
         flags=re.IGNORECASE,
     )
     if m:
@@ -820,17 +837,24 @@ def decompose_tts_fragments(sentence, cache_dir=TTS_CACHE_DIR):
         if action == "make a u-turn":
             action = "make a U-turn"
         parts = [f"In {q_n} {step_word}, {action}."]
-        if m.group(3):
-            onto_part = m.group(3).strip()
-            # If clock wasn't separated by regex because of greediness, strip trailing ", H o'clock"
-            m_clk = re.match(r"^(.+?),\s*(\d+)\s+o'clock$", onto_part, flags=re.IGNORECASE)
-            if m_clk:
-                parts.append(f"onto {m_clk.group(1).strip()}.")
-                parts.append(f"{max(1, min(12, int(m_clk.group(2))))} o'clock.")
-                return parts
-            parts.append(f"onto {onto_part}.")
-        if m.group(4):
-            parts.append(f"{max(1, min(12, int(m.group(4))))} o'clock.")
+        rest = " ".join(m.group(3).strip().split())
+        if rest:
+            after_part = None
+            onto_part = None
+            m_after = re.split(r"\s*\bafter\s+", rest, maxsplit=1, flags=re.IGNORECASE)
+            if len(m_after) == 2:
+                before_after = m_after[0].strip()
+                after_part = m_after[1].strip()
+                if before_after.lower().startswith("onto "):
+                    onto_part = before_after[5:].strip()
+            elif rest.lower().startswith("onto "):
+                onto_part = rest[5:].strip()
+            if onto_part:
+                parts.append(f"onto {onto_part}.")
+            if after_part:
+                parts.append(f"after {after_part}.")
+        if clock_part:
+            parts.append(clock_part)
         return parts
 
     # "Turn left/right/Make a U-turn onto <road> now."
@@ -1650,6 +1674,8 @@ def main():
     haptics = HapticFeedback()
     global _active_haptics
     _active_haptics = haptics
+    audio_beacon = AudioBeacon()
+    audio_beacon.start()
     floor_tracker = FloorTracker()
     
     camera_url = resolve_camera_url(args, APP_CONFIG)
@@ -1662,6 +1688,7 @@ def main():
     else:
         cap = connect_camera_with_retry(camera_url, width=640, height=480)
         if cap is None:
+            audio_beacon.stop()
             heading_provider.stop()
             speak("Error, sir. I am unable to access the phone camera feed at that IP address.")
             return
@@ -1817,6 +1844,35 @@ def main():
                     play_listening_beep(TTS_CACHE_DIR)
                 elif nav_msg:
                     speak(nav_msg, allow_network=False, priority=PRIORITY_NAV)
+            if navigator.active and navigator.beacon_enabled and cur_loc is not None:
+                wp = navigator.get_beacon_target(lat=cur_loc.lat, lon=cur_loc.lon)
+                if wp is not None:
+                    audio_beacon.update_state(
+                        active=True,
+                        enabled=True,
+                        user_heading=h_info.get("heading"),
+                        user_lat=cur_loc.lat,
+                        user_lon=cur_loc.lon,
+                        waypoint_lat=wp["lat"],
+                        waypoint_lon=wp["lon"],
+                        dist_to_turn_m=wp["dist_to_turn_m"],
+                        hazard_active=hazard_active,
+                        speaking=bool(is_speaking or not tts_queue.empty()),
+                    )
+                else:
+                    audio_beacon.update_state(active=False, enabled=navigator.beacon_enabled)
+            else:
+                audio_beacon.update_state(active=False, enabled=navigator.beacon_enabled)
+        else:
+            haz_active = (is_speaking and current_tts_priority == PRIORITY_HAZARD) or (
+                (time.time() - last_hazard_spoken_time) < 1.5
+            )
+            audio_beacon.update_state(
+                active=False,
+                enabled=getattr(navigator, "beacon_enabled", True),
+                hazard_active=haz_active,
+                speaking=bool(is_speaking or not tts_queue.empty() or is_voice_listening()),
+            )
             
         # Check if the user asked a question
         if not question_queue.empty():
@@ -2514,6 +2570,7 @@ def main():
         for oid in stale_ids:
             del object_history[oid]
 
+    audio_beacon.stop()
     heading_provider.stop()
     if cap is not None:
         cap.release()

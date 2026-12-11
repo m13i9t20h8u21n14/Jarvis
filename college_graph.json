@@ -12,8 +12,8 @@
     "geofence_clip_buffer_m": 5.0
   },
   "main_gate": {
-    "lat": 13.3277151,
-    "lon": 77.1245245
+    "lat": 13.3276217,
+    "lon": 77.1245137
   },
   "boundary_polygon": [
     [
@@ -1249,7 +1249,7 @@
       "length_m": 70.0152,
       "safe_weight": 70.0152,
       "road_penalty": 1.0,
-      "highway": "footway",
+      "highway": "residential",
       "name": "Unnamed",
       "geometry": [
         [
@@ -1301,7 +1301,7 @@
       "length_m": 72.6296,
       "safe_weight": 72.6296,
       "road_penalty": 1.0,
-      "highway": "footway",
+      "highway": "residential",
       "name": "Unnamed",
       "geometry": [
         [
@@ -1449,7 +1449,7 @@
       "length_m": 90.6239,
       "safe_weight": 90.6239,
       "road_penalty": 1.0,
-      "highway": "footway",
+      "highway": "residential",
       "name": "Unnamed",
       "geometry": [
         [
@@ -2885,7 +2885,7 @@
       "length_m": 70.3837,
       "safe_weight": 70.3837,
       "road_penalty": 1.0,
-      "highway": "footway",
+      "highway": "residential",
       "name": "Unnamed",
       "geometry": [
         [
@@ -2913,7 +2913,7 @@
       "length_m": 164.3648,
       "safe_weight": 164.3648,
       "road_penalty": 1.0,
-      "highway": "footway",
+      "highway": "residential",
       "name": "Unnamed",
       "geometry": [
         [
@@ -3535,8 +3535,8 @@
       "spoken_name": "Main Gate",
       "type": "landmark",
       "has_entrance": true,
-      "lat": 13.3277151,
-      "lon": 77.1245245,
+      "lat": 13.3276217,
+      "lon": 77.1245137,
       "aliases": [
         "main gate",
         "college gate",
