@@ -53,6 +53,23 @@ class HapticFeedback:
             
     def trigger_both(self, duration=1.0):
         threading.Thread(target=self._buzz_both, args=(duration,), daemon=True).start()
+
+    def trigger_double_both(self, pulse_s=0.18, gap_s=0.14):
+        """Play a distinct double haptic pulse on both motors (e.g. camera health warning)."""
+        threading.Thread(target=self._buzz_double_both, args=(pulse_s, gap_s), daemon=True).start()
+
+    def _buzz_double_both(self, pulse_s, gap_s):
+        if self.enabled:
+            for idx in range(2):
+                self.GPIO.output(self.LEFT_MOTOR_PIN, self.GPIO.HIGH)
+                self.GPIO.output(self.RIGHT_MOTOR_PIN, self.GPIO.HIGH)
+                time.sleep(pulse_s)
+                self.GPIO.output(self.LEFT_MOTOR_PIN, self.GPIO.LOW)
+                self.GPIO.output(self.RIGHT_MOTOR_PIN, self.GPIO.LOW)
+                if idx == 0:
+                    time.sleep(gap_s)
+        else:
+            print(f"[HAPTIC SIMULATION]: Double-buzzing BOTH motors ({pulse_s}s x2, gap {gap_s}s) (CAMERA HEALTH ALERT)")
         
     def _buzz_both(self, duration):
         if self.enabled:

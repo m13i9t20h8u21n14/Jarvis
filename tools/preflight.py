@@ -24,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 os.environ.setdefault("YOLO_CONFIG_DIR", tempfile.gettempdir())
 
 import assistant
+from camera_health import BLOCKED as CAM_BLOCKED, FROZEN as CAM_FROZEN, CameraHealthMonitor
 from compass_heading import HeadingProvider, sensors_url_from_camera_url
 from config_manager import get_camera_url, get_campus_files, get_microphone, load_config
 from gps_receiver import GPS_FILENAME, get_current_location, is_port_accepting_local
@@ -400,8 +401,98 @@ def check_compass(
     )
 
 
-def check_camera_stream(camera_url, timeout_s=3.5, probe_fn=None):
-    """Verify configured camera_url HTTP stream or local camera index is reachable."""
+def _sample_http_mjpeg_frames(camera_url, timeout_s=3.5, sample_sec=2.3, max_frames=12):
+    """Read and decode JPEG frames from an HTTP MJPEG camera stream up to sample_sec."""
+    import cv2
+    import numpy as np
+
+    req = urllib.request.Request(camera_url, method="GET")
+    frames = []
+    had_bytes = False
+    buf = bytearray()
+    with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+        status = int(getattr(resp, "status", 200) or 200)
+        start = time.monotonic()
+        mon = CameraHealthMonitor(smooth_sec=0.0, frozen_sec=2.0)
+        while len(frames) < max_frames:
+            chunk = resp.read(8192)
+            now_m = time.monotonic()
+            if not chunk:
+                break
+            had_bytes = True
+            buf.extend(chunk)
+            while True:
+                s_idx = buf.find(b"\xff\xd8")
+                e_idx = buf.find(b"\xff\xd9", s_idx + 2) if s_idx >= 0 else -1
+                if s_idx < 0 or e_idx < 0:
+                    if len(buf) > 1_000_000:
+                        del buf[:-65536]
+                    break
+                jpg_bytes = bytes(buf[s_idx : e_idx + 2])
+                del buf[: e_idx + 2]
+                arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+                decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if decoded is not None:
+                    t_frame = time.monotonic()
+                    frames.append((t_frame, decoded))
+                    res = mon.update(frame=decoded, now=t_frame)
+                    # Exit fast once we see 2+ changing non-blocked frames
+                    if len(frames) >= 2 and mon._last_change_mono == t_frame and res["state"] != CAM_BLOCKED:
+                        return status, had_bytes, frames
+            if (now_m - start) >= float(sample_sec):
+                break
+    return status, had_bytes, frames
+
+
+def _evaluate_startup_camera_frames(frames_with_mono, raw_label, http_status=None):
+    """Assess decoded startup frames using CameraHealthMonitor; FAIL on BLOCKED or FROZEN."""
+    status_prefix = f"HTTP {http_status}, " if http_status is not None else ""
+    if not frames_with_mono:
+        return CheckResult(
+            name="Camera Stream",
+            passed=False,
+            detail=f"{raw_label} reachable ({status_prefix}no frames decoded / camera frozen)",
+            fix_hint="Restart IP Webcam server or verify camera feed is actively streaming.",
+            meta={"camera_url": raw_label, "state": CAM_FROZEN},
+        )
+
+    mon = CameraHealthMonitor(smooth_sec=0.0, frozen_sec=2.0)
+    last_res = None
+    for t_frame, fr in frames_with_mono:
+        last_res = mon.update(frame=fr, now=float(t_frame))
+
+    state = last_res["state"]
+    metrics = last_res.get("metrics") or {}
+    mean_luma = metrics.get("mean_luma")
+    luma_txt = f", mean={mean_luma:.1f}/255" if mean_luma is not None else ""
+
+    if state == CAM_BLOCKED:
+        return CheckResult(
+            name="Camera Stream",
+            passed=False,
+            detail=f"{raw_label} camera BLOCKED (covered/black{luma_txt})",
+            fix_hint="Uncover the phone camera lens / lift phone off table or pocket before starting.",
+            meta={"camera_url": raw_label, "state": state, "mean_luma": mean_luma},
+        )
+    if state == CAM_FROZEN:
+        return CheckResult(
+            name="Camera Stream",
+            passed=False,
+            detail=f"{raw_label} camera FROZEN (identical frames > 2 s)",
+            fix_hint="Restart IP Webcam server on phone or wake the phone camera stream.",
+            meta={"camera_url": raw_label, "state": state, "mean_luma": mean_luma},
+        )
+
+    return CheckResult(
+        name="Camera Stream",
+        passed=True,
+        detail=f"{raw_label} reachable ({status_prefix}state={state}{luma_txt})",
+        meta={"camera_url": raw_label, "state": state, "mean_luma": mean_luma},
+    )
+
+
+def check_camera_stream(camera_url, timeout_s=3.5, probe_fn=None, frames_probe_fn=None):
+    """Verify configured camera_url stream is reachable AND neither BLOCKED nor FROZEN."""
     raw = str(camera_url or "").strip()
     if not raw:
         return CheckResult(
@@ -411,6 +502,10 @@ def check_camera_stream(camera_url, timeout_s=3.5, probe_fn=None):
             fix_hint="Set 'camera_url' in config.json (e.g. http://<phone-ip>:8080/video) or pass --camera.",
             meta={},
         )
+
+    if frames_probe_fn is not None:
+        status, frames = frames_probe_fn(raw, timeout_s)
+        return _evaluate_startup_camera_frames(frames, raw, http_status=status)
 
     if probe_fn is not None:
         ok, detail = probe_fn(raw, timeout_s)
@@ -424,24 +519,16 @@ def check_camera_stream(camera_url, timeout_s=3.5, probe_fn=None):
 
     if raw.lower().startswith(("http://", "https://")):
         try:
-            req = urllib.request.Request(raw, method="GET")
-            with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
-                status = int(getattr(resp, "status", 200) or 200)
-                chunk = resp.read(256)
-            if status < 400 and len(chunk) > 0:
+            status, had_bytes, frames = _sample_http_mjpeg_frames(raw, timeout_s=timeout_s)
+            if status >= 400 or not had_bytes:
                 return CheckResult(
                     name="Camera Stream",
-                    passed=True,
-                    detail=f"{raw} reachable (HTTP {status})",
-                    meta={"camera_url": raw, "status": status},
+                    passed=False,
+                    detail=f"{raw} returned HTTP {status} (no stream data)",
+                    fix_hint="Start server in IP Webcam app and confirm the phone URL.",
+                    meta={"camera_url": raw},
                 )
-            return CheckResult(
-                name="Camera Stream",
-                passed=False,
-                detail=f"{raw} returned HTTP {status} with {len(chunk)} bytes",
-                fix_hint="Start server in IP Webcam app and confirm the phone URL.",
-                meta={"camera_url": raw},
-            )
+            return _evaluate_startup_camera_frames(frames, raw, http_status=status)
         except Exception as exc:
             return CheckResult(
                 name="Camera Stream",
@@ -457,9 +544,17 @@ def check_camera_stream(camera_url, timeout_s=3.5, probe_fn=None):
         src = int(raw) if raw.lstrip("-").isdigit() else raw
         cap = cv2.VideoCapture(src)
         opened = bool(cap.isOpened())
+        frames = []
+        if opened:
+            t0 = time.monotonic()
+            while (time.monotonic() - t0) < 2.2 and len(frames) < 6:
+                ret, fr = cap.read()
+                if ret and fr is not None:
+                    frames.append((time.monotonic(), fr))
+                time.sleep(0.05)
         cap.release()
         if opened:
-            return CheckResult(name="Camera Stream", passed=True, detail=f"local source '{raw}' opened")
+            return _evaluate_startup_camera_frames(frames, f"local '{raw}'")
     except Exception as exc:
         return CheckResult(
             name="Camera Stream",

@@ -181,6 +181,25 @@ def test_compass_and_camera_and_mic_vosk_and_tts_cache():
     )
     assert cam_ok.passed is True
 
+    import numpy as np
+
+    black = np.zeros((120, 160, 3), dtype=np.uint8)
+    cam_blocked = preflight.check_camera_stream(
+        "http://127.0.0.1:8080/video",
+        frames_probe_fn=lambda _u, _t: (200, [(1.0, black), (1.2, black)]),
+    )
+    assert cam_blocked.passed is False
+    assert "BLOCKED" in cam_blocked.detail
+
+    lit = np.full((120, 160, 3), 140, dtype=np.uint8)
+    lit[20:80, 30:100] = (30, 180, 220)
+    cam_frozen = preflight.check_camera_stream(
+        "http://127.0.0.1:8080/video",
+        frames_probe_fn=lambda _u, _t: (200, [(1.0, lit), (3.3, lit.copy())]),
+    )
+    assert cam_frozen.passed is False
+    assert "FROZEN" in cam_frozen.detail
+
     # Mic (headset) + Vosk mock load
     cfg = load_config()
     cf = get_campus_files("siddaganga_mutt", config_data=cfg)

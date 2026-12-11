@@ -168,6 +168,14 @@ def _pick_sensor_values(payload, candidate_keys):
     return None
 
 
+def extract_ipwebcam_gravity(payload):
+    """Extract latest 3-axis gravity or accelerometer vector [ax, ay, az] from IP Webcam /sensors.json."""
+    vec = _pick_sensor_values(payload, ("gravity", "accel", "accelerometer"))
+    if vec and len(vec) >= 3:
+        return (float(vec[0]), float(vec[1]), float(vec[2]))
+    return None
+
+
 def heading_from_ipwebcam_sensors(payload):
     """
     Parse IP Webcam /sensors.json payload.
@@ -277,6 +285,8 @@ class HeadingProvider:
         self._compass_unstable = False
         self._hint_spoken = False
         self._unavailable_spoken = False
+        self._last_gravity = None
+        self._last_gravity_mono = -1e9
         self._termux_disabled_until = 0.0
         self._running = False
         self._thread = None
@@ -288,6 +298,11 @@ class HeadingProvider:
         with urllib.request.urlopen(req, timeout=self.http_timeout_s) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
         payload = json.loads(raw)
+        grav = extract_ipwebcam_gravity(payload)
+        if grav is not None:
+            with self._lock:
+                self._last_gravity = grav
+                self._last_gravity_mono = time.monotonic()
         return heading_from_ipwebcam_sensors(payload)
 
     def fetch_termux_once(self):
@@ -514,3 +529,11 @@ class HeadingProvider:
         """Allow the one-time 'Compass not available.' announcement to fire again on a new session."""
         with self._lock:
             self._unavailable_spoken = False
+
+    def get_latest_gravity(self, max_age_s=3.0, now_mono=None):
+        """Return latest (ax, ay, az) gravity/accel vector from /sensors.json if fresh within max_age_s, else None."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            if self._last_gravity is not None and (now - self._last_gravity_mono) <= float(max_age_s):
+                return self._last_gravity
+            return None

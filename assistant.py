@@ -68,6 +68,14 @@ from perception.distance_engine import DistanceEngine
 from perception.free_space_engine import FreeSpaceEngine
 from perception.stair_detector import StairDetector
 from haptics import HapticFeedback
+from camera_health import (
+    CameraHealthMonitor,
+    HEALTHY as CAM_HEALTHY,
+    TOO_DARK as CAM_TOO_DARK,
+    STATE_MESSAGES as CAM_STATE_MESSAGES,
+    CLEAR_MESSAGE as CAM_CLEAR_MESSAGE,
+    draw_camera_health_hud,
+)
 
 def parse_args(argv=None):
     """Parse CLI flags for display mode, camera URL, microphone, and wake debug."""
@@ -339,6 +347,7 @@ class ObstacleStabilizer:
         has_bad_floor=False,
         zero_step_silenced=False,
         muted_while_listening=False,
+        suppress_clear=False,
     ):
         """
         Decide what alert/clear action (if any) to emit on the current frame.
@@ -438,7 +447,7 @@ class ObstacleStabilizer:
 
         had_active_hazard = bool(self.last_spoken_obstacle) and (self.last_spoken_obstacle != "Clear")
         absent_duration = (cur_now - self._absent_since) if self._absent_since is not None else 0.0
-        if had_active_hazard and safe_floor_ok and (not has_bad_floor) and (absent_duration >= self.clear_delay_s):
+        if (not suppress_clear) and had_active_hazard and safe_floor_ok and (not has_bad_floor) and (absent_duration >= self.clear_delay_s):
             self.last_spoken_obstacle = "Clear"
             self.last_spoken_distance = 0
             return {
@@ -974,6 +983,11 @@ def build_alert_vocabulary(config_data, class_names=None, destinations_path=None
         "Shutting down.",
         "Goodbye, sir.",
         "Camera not available.",
+        "Camera blocked.",
+        "Too dark for the camera.",
+        "Camera not updating.",
+        "Phone is lying flat.",
+        "Camera clear.",
         "Retrying.",
         "Initializing protocols, sir.",
         "Please wait while I load the 3D vision systems.",
@@ -1784,6 +1798,7 @@ def main():
         hazard_cooldown=HAZARD_COOLDOWN,
         clear_delay_s=3.0,
     )
+    camera_health = CameraHealthMonitor()
 
     # Advanced Navigation Feature States
     object_history = {} # Tracks temporal box sizes for collision prediction
@@ -1816,7 +1831,7 @@ def main():
             ret, frame = cap.read()
             t_capture = time.perf_counter() - t_stage
             if not ret:
-                continue
+                frame = None
 
         # Turn-by-turn campus navigation & pending-GPS route start (paused during voice capture; hazards take priority)
         if (navigator.active or getattr(navigator, "pending_route", None) is not None) and not is_voice_listening():
@@ -2040,7 +2055,46 @@ def main():
             time.sleep(0.05)
             continue
 
+        # --- Camera Health Check (runs BEFORE YOLO/depth/floor/stair alerts) ---
+        cam_health_res = camera_health.update(
+            frame=frame,
+            gravity=heading_provider.get_latest_gravity(),
+            now=time.monotonic(),
+        )
+        cam_state = cam_health_res["state"]
+        if cam_health_res["double_haptic"]:
+            haptics.trigger_double_both()
+        if cam_health_res["speak_msg"] and not is_voice_listening():
+            speak(cam_health_res["speak_msg"], allow_network=False, priority=PRIORITY_NAV)
+
+        if cam_health_res["suppress_all_hazards"] or frame is None:
+            obstacle_stabilizer.reset()
+            prev_raw_depth = None
+            prev_safe_floor_mask = None
+            prev_stair_result = None
+            prev_path_blocked = False
+            highest_y_history.clear()
+            zero_step_obstacle_type = None
+            zero_step_start_time = None
+            if show_window:
+                ts_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+                paused_frame = frame.copy() if frame is not None else None
+                paused_banner = CAM_STATE_MESSAGES.get(cam_state, "Camera paused.") + " Alerts paused"
+                canvas = draw_camera_health_hud(
+                    paused_frame,
+                    cam_state,
+                    hud_text=f"{active_mode.upper()} | {paused_banner}",
+                    hud_color=(0, 0, 255),
+                    ts_str=ts_str,
+                )
+                cv2.imshow("Jarvis View", canvas)
+                cv2.waitKey(1)
+            else:
+                time.sleep(0.03)
+            continue
+
         # --- Navigation Mode ---
+        min_yolo_conf = cam_health_res.get("min_yolo_conf")
         run_depth_frame = (frame_count % 2 == 0)
 
         t_stage = time.perf_counter()
@@ -2070,7 +2124,9 @@ def main():
         
         for result in results_standard:
             for box in result.boxes:
-                coords, cls_id, obj_id, _conf = unpack_yolo_box(box)
+                coords, cls_id, obj_id, conf = unpack_yolo_box(box)
+                if min_yolo_conf is not None and conf < min_yolo_conf:
+                    continue
                 cls_name = yolo_model.names[cls_id]
                 if cls_name not in current_valid_classes:
                     continue # Skip objects not in active profile
@@ -2079,7 +2135,9 @@ def main():
         if results_nav:
             for result in results_nav:
                 for box in result.boxes:
-                    coords, cls_id, _obj_id, _conf = unpack_yolo_box(box)
+                    coords, cls_id, _obj_id, conf = unpack_yolo_box(box)
+                    if min_yolo_conf is not None and conf < min_yolo_conf:
+                        continue
                     if cls_id not in class_names:
                         continue # Ignore ignored classes (e.g., traffic lights)
                     obs_name = class_names[cls_id]
@@ -2258,7 +2316,9 @@ def main():
                 print("[DEBUG_DEPTH] Largest: None")
 
         # --- 3D Depth Engine (Generic Obstacles & Walls) ---
-        if not obstacle_detected and raw_depth is not None and free_space_engine:
+        has_yolo_obstacle = any(obs_name != "sidewalk" for _c, obs_name, _oid in all_boxes)
+        allow_depth_wall = (not cam_health_res.get("require_yolo_for_wall", False)) or has_yolo_obstacle
+        if (not obstacle_detected) and allow_depth_wall and (raw_depth is not None) and free_space_engine:
             corridors = free_space_engine.estimate(raw_depth)
             if corridors:
                 wall = corridors.get("wall_geometry", {})
@@ -2413,6 +2473,7 @@ def main():
             has_bad_floor=has_bad_floor,
             zero_step_silenced=is_silenced,
             muted_while_listening=is_voice_listening(),
+            suppress_clear=bool(cam_health_res.get("suppress_path_clear", False)),
         )
         stabilized = alert_res.get("stabilized")
         if stabilized is not None:
@@ -2531,13 +2592,14 @@ def main():
             else:
                 hud_text = f"{active_mode.upper()} | Path clear"
                 hud_color = (0, 255, 0)
-            cv2.rectangle(annotated_frame, (8, height - 38), (min(width - 8, 18 + len(hud_text) * 11), height - 8), (0, 0, 0), -1)
-            cv2.putText(annotated_frame, hud_text, (14, height - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.65, hud_color, 2)
-
-            # Draw processed-frame wall-clock timestamp for glass-to-glass latency measurement
             ts_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-            cv2.rectangle(annotated_frame, (8, 8), (245, 44), (0, 0, 0), -1)
-            cv2.putText(annotated_frame, ts_str, (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+            draw_camera_health_hud(
+                annotated_frame,
+                cam_state,
+                hud_text=hud_text,
+                hud_color=hud_color,
+                ts_str=ts_str,
+            )
 
             cv2.imshow("Jarvis View", annotated_frame)
             cv2.waitKey(1)
