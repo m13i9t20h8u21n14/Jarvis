@@ -1,3 +1,5 @@
+import difflib
+import inspect
 import json
 import math
 import os
@@ -197,6 +199,13 @@ def build_nav_command_grammar(destinations_path="destinations.json", campus_name
             for place in place_terms:
                 for prefix in ("take me to", "go to", "navigate to"):
                     phrases.append(f"{prefix} {place}")
+                p_words = place.split()
+                if len(p_words) >= 2 or (
+                    len(place) >= 4
+                    and place not in YESNO_CANONICAL
+                    and place not in ("hall", "house", "school", "gate", "office", "centre", "center", "room")
+                ):
+                    phrases.append(place)
         except Exception as exc:
             print(f"[Voice] Failed loading command grammar destinations ({exc}); using base commands.")
 
@@ -216,6 +225,144 @@ def build_nav_command_grammar(destinations_path="destinations.json", campus_name
         f"take me to {prompt_places}; where am I, how far, repeat, stop navigation, list places."
     )
     return deduped, initial_prompt
+
+
+_GENERIC_NAV_PREFIXES = frozenset({
+    "take",
+    "take me",
+    "take me to",
+    "go",
+    "go to",
+    "navigate",
+    "navigate to",
+})
+
+
+def _format_spoken_phrase(phrase):
+    """Normalize display capitalization of recognized grammar tokens (e.g. 'where am i' -> 'where am I')."""
+    tokens = str(phrase or "").strip().split()
+    return " ".join("I" if t.lower() == "i" else t for t in tokens)
+
+
+def format_voice_failure_reply(heard_text="", suggestion="", failure_count=1):
+    """
+    Build helpful failure speech:
+      - With a close suggestion: 'I heard <heard>. Say <suggestion>.'
+      - Otherwise: 'I didn't catch that.'
+      - On every 3rd consecutive failure: append 'Say list places, or take me to, then a place.'
+    """
+    heard_clean = _format_spoken_phrase(_clean_grammar_phrase(heard_text))
+    sug_clean = _format_spoken_phrase(_clean_grammar_phrase(suggestion))
+    if heard_clean and sug_clean:
+        base = f"I heard {heard_clean}. Say {sug_clean}."
+    else:
+        base = "I didn't catch that."
+    if int(failure_count or 0) >= 3 and (int(failure_count) % 3) == 0:
+        return f"{base} Say list places, or take me to, then a place."
+    return base
+
+
+def match_vosk_grammar_candidate(stripped_text, valid_phrases):
+    """
+    Compare a cleaned Vosk hypothesis against grammar phrases using exact match,
+    word-prefix matching, and word-level + character similarity.
+
+    Returns (status, best_phrase, close_phrases, best_score):
+      - 'exact': exact grammar phrase match
+      - 'direct': >= 0.80 similarity with a single clearly best match (e.g. clipped 'where am' -> 'where am i')
+      - 'confirm': 2+ close phrases >= 0.75 (ambiguous near-match -> 'Did you mean <phrase>? Say yes or no.')
+      - 'suggest': best guess in [0.45, 0.75) (not executed; suggests 'I heard X. Say Y.')
+      - 'none': nonsense / multi-phrase word salad
+    """
+    q = _clean_grammar_phrase(stripped_text)
+    phrases = [
+        _clean_grammar_phrase(p)
+        for p in (valid_phrases or [])
+        if p and str(p).strip().lower() not in ("[unk]", "<unk>")
+    ]
+    phrases = list(dict.fromkeys(p for p in phrases if p))
+    if not q or not phrases:
+        return "none", None, [], 0.0
+
+    phrase_set = set(phrases)
+    if q in phrase_set:
+        return "exact", q, [q], 1.0
+
+    q_words = q.split()
+    # Reject chained multi-phrase commands and short 2-word filler gibberish ('at a', etc.)
+    if len(re.findall(r"\b(take me to|go to|navigate to)\b", q)) >= 2:
+        return "none", None, [], 0.0
+    if len(q) <= 4 and len(q_words) >= 2:
+        return "none", None, [], 0.0
+    if len(q_words) >= 7 and not q.startswith(("take me to ", "go to ", "navigate to ")):
+        return "none", None, [], 0.0
+
+    prefix_counts = {}
+    for p in phrases:
+        pw = p.split()
+        for k in range(1, len(pw) + 1):
+            pref = tuple(pw[:k])
+            prefix_counts[pref] = prefix_counts.get(pref, 0) + 1
+
+    scored = []
+    for p in phrases:
+        pw = p.split()
+        score = 0.0
+
+        # Exact word-prefix (clipped endings such as "where am" -> "where am i", "how" -> "how far")
+        if len(q_words) < len(pw) and pw[: len(q_words)] == q_words:
+            q_key = tuple(q_words)
+            cnt = prefix_counts.get(q_key, 0)
+            if q in _GENERIC_NAV_PREFIXES:
+                score = 0.48
+            elif len(q_words) >= 2:
+                score = max(0.85, min(0.96, len(q_words) / float(len(pw)) + 0.18))
+            elif len(q_words[0]) >= 3 and 1 <= cnt <= 4:
+                score = 0.85
+
+        # Word-level + full sequence similarity fallback
+        if score == 0.0:
+            best_w = 0.0
+            for qw in q_words:
+                w_max = 0.0
+                for cw in pw:
+                    if len(qw) >= 3 and cw.startswith(qw):
+                        w_sc = max(0.80, len(qw) / float(max(1, len(cw))))
+                    else:
+                        w_sc = difflib.SequenceMatcher(None, qw, cw).ratio()
+                    if w_sc > w_max:
+                        w_max = w_sc
+                best_w += w_max
+            word_sim = best_w / float(max(len(q_words), len(pw)))
+            seq_sim = difflib.SequenceMatcher(None, q, p).ratio()
+            score = 0.5 * word_sim + 0.5 * seq_sim
+
+        scored.append((score, p))
+
+    scored.sort(key=lambda item: (-item[0], len(item[1]), item[1]))
+    best_score, best_p = scored[0]
+
+    # When multiple phrases share the same top tier (within 0.06 and >= 0.75), disambiguate cleanly.
+    close = [p for sc, p in scored if sc >= 0.75]
+    if len(close) >= 2:
+        # Collapse identical destination meaning when prefixed query matches only 'take me to X' vs bare 'X'
+        close_no_bare_dup = []
+        close_set = set(close)
+        for p in close:
+            stripped_pref = re.sub(r"^(take me to|go to|navigate to)\s+", "", p)
+            if p != stripped_pref and stripped_pref in close_set and not q.startswith(("take ", "go ", "navigate ")):
+                continue
+            close_no_bare_dup.append(p)
+        if len(close_no_bare_dup) >= 2:
+            top_pair = [p for sc, p in scored if sc >= max(0.75, best_score - 0.06)]
+            if len(top_pair) >= 2:
+                return "confirm", best_p, close_no_bare_dup, best_score
+
+    if best_score >= 0.80:
+        return "direct", best_p, [best_p], best_score
+    if best_score >= 0.45:
+        return "suggest", best_p, [best_p], best_score
+    return "none", None, [], best_score
 
 
 def filter_voice_transcript(text, allow_yesno=False):
@@ -740,7 +887,11 @@ class VoiceEngine:
         self.confirmation_active = False
         self._capturing_audio = False
         self._last_vosk_raw_text = ""
+        self._last_vosk_stripped = ""
+        self._last_vosk_suggestion = None
+        self._last_vosk_confirm = None
         self._vosk_heard_something = False
+        self.consecutive_failures = 0
         self.last_transcript_info = {"text": "", "confidence": None, "source": "", "words": []}
         self._last_vosk_partial = ""
         self._last_wake_trigger_mono = -1e9
@@ -1060,6 +1211,9 @@ class VoiceEngine:
         Returns (filtered_text, avg_word_confidence_or_None, word_items).
         """
         self._last_vosk_raw_text = ""
+        self._last_vosk_stripped = ""
+        self._last_vosk_suggestion = None
+        self._last_vosk_confirm = None
         self._vosk_heard_something = False
         allow_yn = bool(yesno_only or self.confirmation_active)
         rec = self.vosk_yesno_rec if allow_yn else self.vosk_cmd_rec
@@ -1081,6 +1235,7 @@ class VoiceEngine:
                 if tok.lower() not in ("[unk]", "<unk>")
             ]
             stripped = _clean_grammar_phrase(" ".join(kept_tokens))
+            self._last_vosk_stripped = stripped
             kept_confs = [
                 float(w["conf"])
                 for w in word_items
@@ -1096,27 +1251,54 @@ class VoiceEngine:
                     for p in DEFAULT_YESNO_GRAMMAR
                     if p != "[unk]"
                 }
-            else:
-                src_grammar = (
-                    self.active_vosk_command_grammar
-                    if self.active_vosk_command_grammar is not None
-                    else (self.command_grammar or [])
-                )
-                valid_phrases = {
-                    _clean_grammar_phrase(p)
-                    for p in src_grammar
-                    if p != "[unk]"
-                }
+                if stripped not in valid_phrases:
+                    print(f"[Vosk Yes/No Rejected]: {stripped!r} (raw={raw_text!r})")
+                    return "", avg_conf, word_items
+                filtered = filter_voice_transcript(stripped, allow_yesno=True)
+                if filtered:
+                    conf_disp = f"{avg_conf:.2f}" if avg_conf is not None else "n/a"
+                    print(f"[Vosk Yes/No]: {filtered!r} (conf={conf_disp})")
+                return filtered, avg_conf, word_items
 
-            if stripped not in valid_phrases:
+            src_grammar = (
+                self.active_vosk_command_grammar
+                if self.active_vosk_command_grammar is not None
+                else (self.command_grammar or [])
+            )
+            valid_phrases = {
+                _clean_grammar_phrase(p)
+                for p in src_grammar
+                if p != "[unk]"
+            }
+
+            match_status, matched_p, close_list, match_score = match_vosk_grammar_candidate(stripped, valid_phrases)
+            if match_status == "exact":
+                candidate = matched_p
+            elif match_status == "direct":
+                print(f"[Vosk Near-Match]: {stripped!r} -> {matched_p!r} (score={match_score:.2f})")
+                candidate = matched_p
+            elif match_status == "confirm":
+                print(f"[Vosk Confirm Near-Match]: {stripped!r} -> {close_list[:3]}")
+                self._last_vosk_confirm = {
+                    "phrase": matched_p,
+                    "heard": stripped,
+                    "candidates": close_list,
+                    "score": match_score,
+                }
+                return matched_p, avg_conf, word_items
+            elif match_status == "suggest":
+                self._last_vosk_suggestion = matched_p
+                print(f"[Vosk Rejected + Suggest]: {stripped!r} -> 'Say {matched_p}' (score={match_score:.2f})")
+                return "", avg_conf, word_items
+            else:
                 print(f"[Vosk Rejected]: multi-phrase/word salad {stripped!r} (raw={raw_text!r})")
                 return "", avg_conf, word_items
 
-            filtered = filter_voice_transcript(stripped, allow_yesno=allow_yn)
+            filtered = filter_voice_transcript(candidate, allow_yesno=False)
             if filtered:
                 conf_disp = f"{avg_conf:.2f}" if avg_conf is not None else "n/a"
-                label = "Vosk Yes/No" if allow_yn else "Vosk Command"
-                print(f"[{label}]: {filtered!r} (conf={conf_disp})")
+                tag = "Vosk Near-Match" if match_status == "direct" else "Vosk Command"
+                print(f"[{tag}]: {filtered!r} (conf={conf_disp})")
             return filtered, avg_conf, word_items
         except Exception as exc:
             print(f"[Voice] Vosk command recognition failed ({exc}); falling back to Whisper.")
@@ -1132,12 +1314,25 @@ class VoiceEngine:
         rec = self.vosk_yesno_rec if allow_yn else self.vosk_cmd_rec
         vosk_text, avg_conf, word_items = self._transcribe_with_vosk_grammar(audio_data, yesno_only=allow_yn)
         if vosk_text:
-            self.last_transcript_info = {
-                "text": vosk_text,
-                "confidence": avg_conf,
-                "source": "vosk_yesno" if allow_yn else "vosk",
-                "words": word_items,
-            }
+            pending_conf = self._last_vosk_confirm
+            if pending_conf is not None:
+                self.last_transcript_info = {
+                    "text": vosk_text,
+                    "confidence": avg_conf,
+                    "source": "vosk_confirm",
+                    "needs_confirmation": True,
+                    "heard_text": pending_conf.get("heard", self._last_vosk_stripped),
+                    "candidates": pending_conf.get("candidates", []),
+                    "words": word_items,
+                }
+            else:
+                self.last_transcript_info = {
+                    "text": vosk_text,
+                    "confidence": avg_conf,
+                    "source": "vosk_yesno" if allow_yn else "vosk",
+                    "needs_confirmation": False,
+                    "words": word_items,
+                }
             return self.last_transcript_info
 
         # In nav_only mode, never fall back to Whisper for commands (Vosk grammar only).
@@ -1146,6 +1341,8 @@ class VoiceEngine:
                 "text": "",
                 "confidence": avg_conf,
                 "source": "vosk_rejected" if self._vosk_heard_something else "vosk_empty",
+                "heard_text": self._last_vosk_stripped,
+                "suggestion": self._last_vosk_suggestion,
                 "words": word_items,
             }
             return self.last_transcript_info
@@ -1642,14 +1839,22 @@ class VoiceEngine:
                                     self._set_capturing_audio(False)
                                 cmd_text = self._transcribe_audio(cmd_audio) if cmd_audio is not None else ""
                                 if cmd_text:
+                                    self.consecutive_failures = 0
                                     cmd_src = self.last_transcript_info.get("source") or "voice"
                                     print(f"[Voice Command ({cmd_src})]: {cmd_text!r}")
                                     callback(cmd_text)
                                 else:
+                                    self.consecutive_failures += 1
                                     print("[Voice] Empty command or silence after wake trigger.")
                                     if self.on_empty_command is not None:
                                         try:
-                                            self.on_empty_command()
+                                            sig = inspect.signature(self.on_empty_command)
+                                            if len(sig.parameters) >= 1:
+                                                info = dict(self.last_transcript_info or {})
+                                                info["failure_count"] = self.consecutive_failures
+                                                self.on_empty_command(info)
+                                            else:
+                                                self.on_empty_command()
                                         except Exception:
                                             pass
                                 self._reset_wake_detector()

@@ -23,6 +23,7 @@ from voice_engine import (
     build_nav_command_grammar,
     ensure_critical_warning_beep_file,
     ensure_listening_beep_file,
+    format_voice_failure_reply,
     play_critical_warning_beep,
     play_listening_beep,
     resolve_wake_phrase,
@@ -469,6 +470,8 @@ def route_user_command(
     nav_only=False,
     voice_confidence=None,
     heading=None,
+    force_confirm=False,
+    heard_text=None,
 ):
     """
     Route a user query explicitly to calibration, turn-by-turn navigation, or Gemini.
@@ -498,12 +501,22 @@ def route_user_command(
             loc=loc,
             voice_confidence=voice_confidence,
             heading=heading,
+            force_confirm=force_confirm,
+            heard_text=heard_text,
         )
     except TypeError:
         try:
-            handled_nav, nav_msgs = navigator.handle_command(question, loc=loc, voice_confidence=voice_confidence)
+            handled_nav, nav_msgs = navigator.handle_command(
+                question,
+                loc=loc,
+                voice_confidence=voice_confidence,
+                heading=heading,
+            )
         except TypeError:
-            handled_nav, nav_msgs = navigator.handle_command(question, loc=loc)
+            try:
+                handled_nav, nav_msgs = navigator.handle_command(question, loc=loc, voice_confidence=voice_confidence)
+            except TypeError:
+                handled_nav, nav_msgs = navigator.handle_command(question, loc=loc)
     if handled_nav:
         if nav_only and nav_msgs == ["I don't know that place."]:
             return "nav", ["I don't know that place.", "Say list places to hear them."]
@@ -718,8 +731,11 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         "Say take me to, then a place name.",
         "Or say list places.",
         "Say list places to hear them.",
+        "Say list places, or take me to, then a place.",
+        "Say the command again.",
         "GPS connected.",
         "GPS not connected.",
+        "GPS not connected, I can't tell where you are yet.",
         "Audio beacon on.",
         "Audio beacon off.",
         "Callouts on.",
@@ -742,6 +758,7 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         phrases.add(f"{building} is at.")
         phrases.add(f"to {building}.")
         phrases.add(f"Did you mean {building}? Say yes or no.")
+        phrases.add(f"Take you to {building}? Say yes or no.")
         if is_water:
             phrases.add(f"You are near {building}.")
             phrases.add(f"You are near {building}. Caution: water tank ahead. Stop here.")
@@ -1172,11 +1189,39 @@ def _enqueue_tts(text, allow_network=True, priority=PRIORITY_SYSTEM, enqueued_at
         tts_queue.not_empty.notify()
     return True
 
+SAFETY_NEVER_STALE_PHRASES = frozenset({
+    "camera blocked",
+    "camera not updating",
+    "phone is lying flat",
+    "gps not connected",
+})
+
+
+def is_safety_never_stale_phrase(text):
+    """Return True if text is a persistent camera/GPS safety status that must never be dropped as stale."""
+    norm = " ".join(str(text or "").strip().lower().rstrip(".!? ").split())
+    return norm in SAFETY_NEVER_STALE_PHRASES
+
+
+def handle_empty_voice_command(tx_info=None):
+    """Speak a helpful suggestion + 3-failure tip when a voice utterance is not matched."""
+    info = tx_info if isinstance(tx_info, dict) else {}
+    msg = format_voice_failure_reply(
+        heard_text=info.get("heard_text", ""),
+        suggestion=info.get("suggestion", ""),
+        failure_count=info.get("failure_count", 1),
+    )
+    speak(msg, allow_network=False)
+
+
 def speak(text, allow_network=True, priority=PRIORITY_SYSTEM):
     now = time.perf_counter()
     full_norm = " ".join(str(text or "").strip().split())
     if not full_norm:
         return
+
+    if is_safety_never_stale_phrase(full_norm):
+        priority = PRIORITY_HAZARD
 
     if is_voice_listening():
         is_critical_stop = (
@@ -1187,6 +1232,15 @@ def speak(text, allow_network=True, priority=PRIORITY_SYSTEM):
             print(f"[Haptic-Only (Listening)]: {full_norm}")
             _trigger_critical_haptic_or_beep(_active_haptics)
         return
+
+    if int(priority) == PRIORITY_HAZARD:
+        drop_non_hazard_tts()
+        if is_speaking and current_tts_priority != PRIORITY_HAZARD:
+            try:
+                if pygame.mixer.music.get_busy():
+                    pygame.mixer.music.stop()
+            except Exception:
+                pass
 
     print(f"\nJarvis: {full_norm}")
 
@@ -1393,7 +1447,7 @@ def tts_loop():
             else:
                 text_to_speak, enqueued_at, allow_network, item_priority = item, None, True, PRIORITY_SYSTEM
 
-            if item_priority == PRIORITY_HAZARD and enqueued_at is not None:
+            if item_priority == PRIORITY_HAZARD and enqueued_at is not None and not is_safety_never_stale_phrase(text_to_speak):
                 age_s = time.perf_counter() - enqueued_at
                 if age_s > 2.0:
                     print(f"[TTS Drop Stale Hazard] age={age_s:.2f}s -> \"{text_to_speak}\"")
@@ -1499,7 +1553,7 @@ def listen_loop(voice_engine=None):
             microphone=get_microphone(APP_CONFIG),
             vad_min_rms=get_vad_min_rms(APP_CONFIG),
             on_mic_error=lambda _err: speak("Microphone not available.", allow_network=False),
-            on_empty_command=lambda: speak("I didn't catch that.", allow_network=False),
+            on_empty_command=handle_empty_voice_command,
             is_tts_busy_fn=lambda: (is_speaking or not tts_queue.empty()),
             clear_tts_fn=prepare_tts_for_wake,
             on_listening_state_change=set_voice_listening,
@@ -1527,7 +1581,15 @@ def listen_loop(voice_engine=None):
         tx_info = getattr(voice_engine, "last_transcript_info", None) or {}
         print(f"You asked: {command}")
         drop_non_hazard_tts()
-        question_queue.put(({"text": command, "confidence": tx_info.get("confidence")}, True))
+        question_queue.put((
+            {
+                "text": command,
+                "confidence": tx_info.get("confidence"),
+                "needs_confirmation": bool(tx_info.get("needs_confirmation")),
+                "heard_text": tx_info.get("heard_text"),
+            },
+            True,
+        ))
 
     # Start continuous openWakeWord background listening
     voice_engine.start_listening_for_wakeword(on_voice_command)
@@ -1736,7 +1798,7 @@ def main():
         whisper_initial_prompt=nav_whisper_prompt,
         nav_only=active_nav_only,
         on_mic_error=lambda _err: speak("Microphone not available.", allow_network=False),
-        on_empty_command=lambda: speak("I didn't catch that.", allow_network=False),
+        on_empty_command=handle_empty_voice_command,
         is_tts_busy_fn=lambda: (is_speaking or not tts_queue.empty()),
         clear_tts_fn=prepare_tts_for_wake,
         on_listening_state_change=set_voice_listening,
@@ -1772,7 +1834,7 @@ def main():
                 speak("GPS connected.", allow_network=False)
                 return
             if time.time() >= deadline:
-                speak("GPS not connected.", allow_network=False)
+                speak("GPS not connected.", allow_network=False, priority=PRIORITY_HAZARD)
                 return
             time.sleep(0.5)
 
@@ -1906,9 +1968,13 @@ def main():
             if isinstance(raw_payload, dict):
                 question = str(raw_payload.get("text") or "")
                 voice_confidence = raw_payload.get("confidence")
+                force_confirm = bool(raw_payload.get("needs_confirmation"))
+                heard_text = raw_payload.get("heard_text")
             else:
                 question = str(raw_payload)
                 voice_confidence = None
+                force_confirm = False
+                heard_text = None
             question_lower = question.lower().strip()
 
             try:
@@ -1979,6 +2045,8 @@ def main():
                     nav_only=active_nav_only,
                     voice_confidence=voice_confidence,
                     heading=h_start_info.get("heading"),
+                    force_confirm=force_confirm,
+                    heard_text=heard_text,
                 )
                 if route_target == "calibrate_start":
                     loc = get_current_location()
@@ -2065,7 +2133,9 @@ def main():
         if cam_health_res["double_haptic"]:
             haptics.trigger_double_both()
         if cam_health_res["speak_msg"] and not is_voice_listening():
-            speak(cam_health_res["speak_msg"], allow_network=False, priority=PRIORITY_NAV)
+            cam_msg = cam_health_res["speak_msg"]
+            cam_prio = PRIORITY_HAZARD if is_safety_never_stale_phrase(cam_msg) else PRIORITY_NAV
+            speak(cam_msg, allow_network=False, priority=cam_prio)
 
         if cam_health_res["suppress_all_hazards"] or frame is None:
             obstacle_stabilizer.reset()

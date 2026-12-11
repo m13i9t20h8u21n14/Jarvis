@@ -1328,7 +1328,16 @@ class TurnByTurnNavigator:
         _ok, msgs = self.start_route(match, loc, now=now, heading=heading)
         return True, msgs
 
-    def handle_command(self, text, loc=None, now=None, voice_confidence=None, heading=None):
+    def handle_command(
+        self,
+        text,
+        loc=None,
+        now=None,
+        voice_confidence=None,
+        heading=None,
+        force_confirm=False,
+        heard_text=None,
+    ):
         """
         Parse local navigation voice/text command before Gemini.
         Returns (handled: bool, spoken_messages: list[str]).
@@ -1340,10 +1349,11 @@ class TurnByTurnNavigator:
         fix_hdr, _ = self._extract_fix(loc)
         self._update_heading(fix=fix_hdr, explicit_heading=heading)
 
-        # -1. Pending Yes/No confirmation ("Did you mean <place>? Say yes or no.")
+        # -1. Pending Yes/No confirmation ("Did you mean <place>? Say yes or no." / "Take you to <place>? Say yes or no.")
         if self.pending_confirmation is not None:
             conf_ctx = self.pending_confirmation
-            dest = conf_ctx["dest"]
+            dest = conf_ctx.get("dest")
+            cmd_text = conf_ctx.get("command_text")
             clean_ans = q.strip(".?! ")
             if clean_ans in YES_CONFIRM_WORDS or re.search(r"\b(yes|yeah|yep|confirm|correct)\b", clean_ans):
                 self.pending_confirmation = None
@@ -1355,6 +1365,14 @@ class TurnByTurnNavigator:
                     yes_no="yes",
                     log_path=self.unmatched_log_path,
                 )
+                if cmd_text:
+                    return self.handle_command(
+                        cmd_text,
+                        loc=loc,
+                        now=now,
+                        voice_confidence=1.0,
+                        heading=heading,
+                    )
                 _ok, msgs = self.start_route(dest, loc, now=now, heading=heading)
                 return True, msgs
             if clean_ans in NO_CONFIRM_WORDS or re.search(r"\b(no|nope|cancel|wrong)\b", clean_ans):
@@ -1367,7 +1385,7 @@ class TurnByTurnNavigator:
                     yes_no="no",
                     log_path=self.unmatched_log_path,
                 )
-                msg = "Say the place name again."
+                msg = "Say the command again." if cmd_text else "Say the place name again."
                 self.logger.log("instruction", msg, loc=loc)
                 return True, [msg]
             if re.search(r"\b(take\s+me\s+to|go\s+to|navigate\s+to|guide\s+me\s+to|stop\s+navigation|list\s+places|where\s+am\s+i|how\s+far)\b", q):
@@ -1380,8 +1398,22 @@ class TurnByTurnNavigator:
                     yes_no=clean_ans,
                     log_path=self.unmatched_log_path,
                 )
-                msg = f"Did you mean {dest['spoken_name']}? Say yes or no."
+                msg = conf_ctx.get("prompt") or f"Did you mean {dest['spoken_name']}? Say yes or no."
                 return True, [msg]
+
+        if force_confirm:
+            prompt_phrase = q
+            self.pending_confirmation = {
+                "dest": None,
+                "command_text": q,
+                "heard_text": heard_text or q,
+                "best_guess": prompt_phrase,
+                "confidence": voice_confidence,
+                "prompt": f"Did you mean {prompt_phrase}? Say yes or no.",
+            }
+            msg = self.pending_confirmation["prompt"]
+            self.logger.log("instruction", msg, loc=loc)
+            return True, [msg]
 
         # 0. Disambiguation reply ("Did you mean A or B?")
         if self.pending_disambiguation is not None:
@@ -1450,12 +1482,14 @@ class TurnByTurnNavigator:
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
-        # 4. Where am I (clock direction + quantized steps)
+        # 4. Where am I (clock direction + quantized steps; answers clearly even without GPS)
         if re.search(r"\bwhere\s+am\s+i\b", q):
             self.logger.log("command", text, loc=loc)
-            valid, err = self.ro.validate_gps_fix(loc)
+            valid, _err = self.ro.validate_gps_fix(loc)
             if not valid:
-                return True, [err]
+                msg = "GPS not connected, I can't tell where you are yet."
+                self.logger.log("instruction", msg, loc=loc)
+                return True, [msg]
             fix, _age = self._extract_fix(loc)
             lat, lon = float(fix["lat"]), float(fix["lon"])
             nearest = min(
@@ -1475,9 +1509,14 @@ class TurnByTurnNavigator:
             self.logger.log("instruction", msg, loc=loc)
             return True, [msg]
 
-        # 4b. How far (clock direction + quantized remaining steps along active route)
+        # 4b. How far (clock direction + quantized remaining steps along active route; answers clearly without GPS)
         if re.search(r"\bhow\s+far\b", q):
             self.logger.log("command", text, loc=loc)
+            valid, _err = self.ro.validate_gps_fix(loc)
+            if not valid:
+                msg = "GPS not connected, I can't tell where you are yet."
+                self.logger.log("instruction", msg, loc=loc)
+                return True, [msg]
             if not self.active or not self.current_dest or not self.route_details:
                 msg = "No active navigation."
                 self.logger.log("instruction", msg, loc=loc)
@@ -1485,9 +1524,8 @@ class TurnByTurnNavigator:
             rem_total_m = self.total_road_m + float(self.route_details.get("last_leg_m", 0.0))
             dest_lat = float(self.route_details.get("target_lat", self.current_dest["lat"]))
             dest_lon = float(self.route_details.get("target_lon", self.current_dest["lon"]))
-            valid, _err = self.ro.validate_gps_fix(loc)
             target_brg = None
-            if valid and self.route_line_proj is not None:
+            if self.route_line_proj is not None:
                 fix, _age = self._extract_fix(loc)
                 f_lat, f_lon = float(fix["lat"]), float(fix["lon"])
                 _xt, prog_m = self.route_line_proj.project(f_lat, f_lon)
@@ -1531,6 +1569,31 @@ class TurnByTurnNavigator:
                 return True, [msg]
 
             return self._begin_route_or_confirm(match, loc, now, text, voice_confidence, meta.get("exact", False), heading=heading)
+
+        # 6. Bare place name/alias ("high school", "library"): treat as 'take me to <place>' and confirm
+        q_clean = re.sub(r"^(the|a|an)\s+", "", q.strip(".?! ")).strip()
+        q_words = q_clean.split()
+        _non_place_starters = {"what", "who", "when", "where", "why", "how", "is", "are", "tell", "hello", "hi", "can", "could", "check"}
+        if 1 <= len(q_words) <= 5 and q_words[0] not in _non_place_starters:
+            status, match, _meta = match_destination_detailed(q_clean, self.destinations, threshold=85.0)
+            if status == "ambiguous":
+                cand_a, cand_b = match
+                self.pending_disambiguation = (cand_a, cand_b)
+                msg = f"Did you mean {cand_a['spoken_name']} or {cand_b['spoken_name']}?"
+                self.logger.log("instruction", msg, loc=loc)
+                return True, [msg]
+            if status == "match" and match is not None:
+                self.logger.log("command", text, loc=loc)
+                msg = f"Take you to {match['spoken_name']}? Say yes or no."
+                self.pending_confirmation = {
+                    "dest": match,
+                    "heard_text": text,
+                    "best_guess": match["spoken_name"],
+                    "confidence": voice_confidence,
+                    "prompt": msg,
+                }
+                self.logger.log("instruction", msg, loc=loc)
+                return True, [msg]
 
         return False, []
 

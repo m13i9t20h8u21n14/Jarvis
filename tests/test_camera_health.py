@@ -210,3 +210,63 @@ def test_too_dark_requires_high_yolo_conf_and_yolo_for_wall_and_hud_and_tts():
         assert phrase in vocab
         p = assistant.get_tts_cache_path(phrase, cache_dir=assistant.TTS_CACHE_DIR)
         assert os.path.exists(p) and os.path.getsize(p) > 0, f"Missing TTS cache for '{phrase}': {p}"
+
+
+def test_safety_messages_use_hazard_priority_interrupt_startup_and_never_drop_stale():
+    import queue
+    import time
+    from unittest import mock
+
+    while not assistant.tts_queue.empty():
+        try:
+            assistant.tts_queue.get_nowait()
+        except queue.Empty:
+            break
+
+    # 1. Enqueue low-priority startup speech and simulate active startup playback
+    assistant.speak("Jarvis online.", allow_network=False, priority=assistant.PRIORITY_SYSTEM)
+    assert assistant.tts_queue.qsize() == 1
+    assistant.is_speaking = True
+    assistant.current_tts_priority = assistant.PRIORITY_SYSTEM
+
+    with mock.patch.object(assistant.pygame.mixer.music, "get_busy", return_value=True), \
+         mock.patch.object(assistant.pygame.mixer.music, "stop") as mock_stop:
+        assistant.speak("Camera blocked.", allow_network=False, priority=assistant.PRIORITY_NAV)
+        mock_stop.assert_called_once()
+
+    items = []
+    while not assistant.tts_queue.empty():
+        items.append(assistant.tts_queue.get_nowait())
+    assistant.is_speaking = False
+    assistant.current_tts_priority = 99
+
+    # Startup speech dropped; "Camera blocked." promoted to PRIORITY_HAZARD
+    assert len(items) == 1
+    assert items[0][0] == assistant.PRIORITY_HAZARD
+    assert items[0][2] == "Camera blocked."
+
+    # 2. Persistent safety phrases queued > 2 s must NOT be dropped as stale in tts_loop
+    played_paths = []
+    fake_offline = mock.MagicMock()
+    fake_offline.getProperty.return_value = []
+    fake_pyttsx3 = mock.MagicMock()
+    fake_pyttsx3.init.return_value = fake_offline
+    fake_offline.say.side_effect = lambda _t: setattr(assistant, "quit_flag", True)
+
+    old_ts = time.perf_counter() - 4.0
+    for phrase in ("Camera blocked.", "Camera not updating.", "Phone is lying flat.", "GPS not connected."):
+        assistant._enqueue_tts(phrase, allow_network=False, priority=assistant.PRIORITY_HAZARD, enqueued_at=old_ts)
+    assistant._enqueue_tts("sentinel_exit", allow_network=False, priority=assistant.PRIORITY_SYSTEM, enqueued_at=time.perf_counter())
+
+    assistant.quit_flag = False
+    with mock.patch.dict(sys.modules, {"pyttsx3": fake_pyttsx3}), \
+         mock.patch.object(assistant.pygame.mixer.music, "load", side_effect=lambda p: played_paths.append(p)), \
+         mock.patch.object(assistant.pygame.mixer.music, "play"), \
+         mock.patch.object(assistant.pygame.mixer.music, "get_busy", return_value=False), \
+         mock.patch.object(assistant.pygame.mixer.music, "unload"):
+        try:
+            assistant.tts_loop()
+        finally:
+            assistant.quit_flag = False
+
+    assert len(played_paths) == 4, played_paths

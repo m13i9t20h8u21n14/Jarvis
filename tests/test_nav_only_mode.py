@@ -22,6 +22,7 @@ from voice_engine import (
     VoiceEngine,
     build_nav_command_grammar,
     filter_voice_transcript,
+    format_voice_failure_reply,
 )
 
 
@@ -581,3 +582,113 @@ def test_vosk_rejects_multi_phrase_word_salad_and_whisper_filters():
     assert res_w_ok["text"] == "take me to post office"
     assert res_w_ok["source"] == "whisper"
     assert len(whisper_calls) == 4
+
+
+def test_vosk_near_match_bare_places_helpful_replies_and_no_gps(tmp_path):
+    """
+    Verify:
+      - Clipped endings ('where am' -> 'where am i', 'how' -> 'how far') run directly.
+      - Ambiguous near-match ('beacon' -> 'beacon on'/'beacon off') asks 'Did you mean ...? Say yes or no.'
+      - Real nonsense is rejected; helpful replies suggest closest phrase and add list-places tip every 3rd failure.
+      - Bare place names ('high school', 'kalyani') ask 'Take you to <Place>? Say yes or no.'
+      - 'where am I' and 'how far' answer cleanly even without GPS.
+    """
+    grammar, prompt = build_nav_command_grammar(str(PROJECT_ROOT / "destinations.json"))
+    assert "high school" in grammar and "kalyani" in grammar
+
+    ve = VoiceEngine(
+        wake_engine="vosk",
+        command_grammar=grammar,
+        whisper_initial_prompt=prompt,
+        nav_only=True,
+    )
+    ve.active_vosk_command_grammar = [p for p in grammar]
+
+    class StubVoskRec:
+        def __init__(self, payloads):
+            self._payloads = list(payloads)
+
+        def Reset(self):
+            pass
+
+        def AcceptWaveform(self, _data):
+            return True
+
+        def FinalResult(self):
+            return json.dumps(self._payloads.pop(0) if self._payloads else {"text": ""})
+
+    ve.vosk_cmd_rec = StubVoskRec([
+        {"text": "where am", "result": [{"word": "where", "conf": 0.9}, {"word": "am", "conf": 0.9}]},
+        {"text": "how", "result": [{"word": "how", "conf": 0.9}]},
+        {"text": "beacon", "result": [{"word": "beacon", "conf": 0.9}]},
+        {"text": "where is", "result": [{"word": "where", "conf": 0.9}, {"word": "is", "conf": 0.9}]},
+        {"text": "xyzzy blarg", "result": [{"word": "xyzzy", "conf": 0.8}, {"word": "blarg", "conf": 0.8}]},
+    ])
+    audio = np.zeros(16000, dtype=np.float32)
+
+    # 1. Clipped "where am" and "how" run directly
+    r1 = ve.transcribe_command_with_confidence(audio)
+    assert r1["text"] == "where am i" and r1["needs_confirmation"] is False
+    r2 = ve.transcribe_command_with_confidence(audio)
+    assert r2["text"] == "how far" and r2["needs_confirmation"] is False
+
+    # 2. Ambiguous near-match ("beacon" -> "beacon on" / "beacon off") -> triggers yes/no confirmation
+    r3 = ve.transcribe_command_with_confidence(audio)
+    assert r3["needs_confirmation"] is True and r3["source"] == "vosk_confirm"
+
+    # 3. Moderate near-miss ("where is") -> rejected with helpful suggestion; pure nonsense -> rejected with no suggestion
+    r4 = ve.transcribe_command_with_confidence(audio)
+    assert r4["text"] == "" and r4["suggestion"] == "where am i"
+    assert format_voice_failure_reply(r4["heard_text"], r4["suggestion"], 1) == "I heard where is. Say where am I."
+
+    r5 = ve.transcribe_command_with_confidence(audio)
+    assert r5["text"] == "" and not r5.get("suggestion")
+    assert format_voice_failure_reply("", "", 2) == "I didn't catch that."
+    assert (
+        format_voice_failure_reply(r4["heard_text"], r4["suggestion"], 3)
+        == "I heard where is. Say where am I. Say list places, or take me to, then a place."
+    )
+
+    # 4. Navigator routing checks
+    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
+    nav = TurnByTurnNavigator(
+        ro,
+        step_length=0.75,
+        destinations_path=str(PROJECT_ROOT / "destinations.json"),
+        log_path=str(tmp_path / "nav_log.csv"),
+        unmatched_log_path=str(tmp_path / "unmatched_commands.csv"),
+    )
+    loc = _make_fix(13.3224522, 77.1466293)
+
+    # Ambiguous near-match -> asks "Did you mean ...? Say yes or no." and confirms on "yes"
+    t_amb, m_amb = assistant.route_user_command(
+        r3["text"],
+        nav,
+        loc=loc,
+        nav_only=True,
+        voice_confidence=r3["confidence"],
+        force_confirm=r3["needs_confirmation"],
+        heard_text=r3["heard_text"],
+    )
+    assert t_amb == "nav" and m_amb == [f"Did you mean {r3['text']}? Say yes or no."]
+    _ty, my = assistant.route_user_command("yes", nav, loc=loc, nav_only=True)
+    assert my[0].startswith("Audio beacon")
+
+    # Bare "high school" -> "Take you to High School? Say yes or no." -> yes starts route
+    t_hs, m_hs = assistant.route_user_command("high school", nav, loc=loc, nav_only=True, voice_confidence=0.95)
+    assert t_hs == "nav" and m_hs == ["Take you to High School? Say yes or no."]
+    assert not nav.active and nav.pending_confirmation is not None
+    _t_hs_y, m_hs_y = assistant.route_user_command("yes", nav, loc=loc, nav_only=True)
+    assert nav.active and nav.current_dest["spoken_name"] == "High School", m_hs_y
+    nav.stop()
+
+    # Bare "kalyani" always confirms regardless of confidence
+    t_k, m_k = assistant.route_user_command("kalyani", nav, loc=loc, nav_only=True, voice_confidence=1.0)
+    assert t_k == "nav" and m_k == ["Take you to Kalyani? Say yes or no."]
+    nav.pending_confirmation = None
+
+    # No GPS: "where am I" and "how far" always answer cleanly
+    t_no_wai, m_no_wai = assistant.route_user_command("where am i", nav, loc=None, nav_only=True)
+    t_no_hf, m_no_hf = assistant.route_user_command("how far", nav, loc=None, nav_only=True)
+    assert t_no_wai == "nav" and m_no_wai == ["GPS not connected, I can't tell where you are yet."]
+    assert t_no_hf == "nav" and m_no_hf == ["GPS not connected, I can't tell where you are yet."]
