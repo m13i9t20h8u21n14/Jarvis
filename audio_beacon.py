@@ -146,6 +146,7 @@ class AudioBeacon:
         self._active = False
         self._enabled = True
         self._user_heading = None
+        self._heading_reliable = False
         self._waypoint_bearing = None
         self._dist_to_turn_m = None
         self._hazard_active = False
@@ -178,16 +179,19 @@ class AudioBeacon:
         dist_to_turn_m=None,
         hazard_active=False,
         speaking=False,
+        heading_reliable=None,
     ):
         """Update live beacon state from the navigation loop."""
         wp_brg = waypoint_bearing
         if wp_brg is None and None not in (user_lat, user_lon, waypoint_lat, waypoint_lon):
             wp_brg = bearing_deg(float(user_lat), float(user_lon), float(waypoint_lat), float(waypoint_lon))
 
+        reliable = (user_heading is not None) if heading_reliable is None else (bool(heading_reliable) and (user_heading is not None))
         with self._lock:
             self._active = bool(active)
             self._enabled = bool(enabled)
-            self._user_heading = float(user_heading) % 360.0 if user_heading is not None else None
+            self._heading_reliable = bool(reliable)
+            self._user_heading = (float(user_heading) % 360.0) if (reliable and user_heading is not None) else None
             self._waypoint_bearing = float(wp_brg) % 360.0 if wp_brg is not None else None
             self._dist_to_turn_m = float(dist_to_turn_m) if dist_to_turn_m is not None else None
             self._hazard_active = bool(hazard_active)
@@ -222,13 +226,25 @@ class AudioBeacon:
                 return None
             if self._hazard_active:
                 return None
-            if self._user_heading is None or self._waypoint_bearing is None:
+            if self._heading_reliable and self._user_heading is not None and self._waypoint_bearing is None:
                 return None
             interval = compute_beacon_tick_interval(self._dist_to_turn_m, active=True)
             if interval is None or (now - self._last_tick_mono) < interval:
                 return None
 
-            pan_info = compute_beacon_pan(self._user_heading, self._waypoint_bearing)
+            if not self._heading_reliable or self._user_heading is None:
+                pan_info = {
+                    "delta_deg": 0.0,
+                    "pan": 0.0,
+                    "left_gain": 0.7071,
+                    "right_gain": 0.7071,
+                    "behind": False,
+                    "region": "center",
+                    "heading_reliable": False,
+                }
+            else:
+                pan_info = compute_beacon_pan(self._user_heading, self._waypoint_bearing)
+                pan_info["heading_reliable"] = True
             volume = DUCKED_BEACON_VOLUME if self._speaking else DEFAULT_BEACON_VOLUME
             self._last_tick_mono = now
             self.tick_count += 1

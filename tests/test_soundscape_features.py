@@ -21,6 +21,7 @@ from audio_beacon import (
     compute_beacon_tick_interval,
     synthesize_stereo_tick_pcm,
 )
+from compass_heading import HeadingProvider
 from route_optimizer import RouteOptimizer
 from tools.simulate_walk import offset_lat_lon
 from turn_by_turn_core import (
@@ -302,5 +303,72 @@ def test_callouts_rate_limit_no_turn_overlap_and_toggles(tmp_path):
     mutt_vocab = set(assistant.build_nav_vocabulary("destinations.json", "campus_graph.json"))
     col_vocab = set(assistant.build_nav_vocabulary("college_destinations.json", "college_graph.json"))
     assert "Audio beacon on." in mutt_vocab and "Callouts off." in col_vocab
+    assert "Compass not available." in mutt_vocab and "Compass not available." in col_vocab
     assert f"Passing {format_landmark_ref('Birla Auditorium')} on your right." in col_vocab
     assert f"after {format_landmark_ref('KC Library')}." in col_vocab
+
+
+def test_beacon_centered_and_compass_unavailable_when_no_reliable_heading():
+    # 1. Provider with no IP Webcam/Termux sensors: even after a moving fix, dropping < 0.7 m/s must NOT keep stale GPS bearing
+    hp = HeadingProvider(camera_url=None)
+    moving = hp.get_heading(gps_fix={"speed": 1.2, "bearing": 135.0}, now_mono=100.0)
+    assert moving["source"] == "gps" and moving["reliable"] is True
+    assert abs(moving["heading"] - 135.0) < 1e-6
+
+    stopped = hp.get_heading(gps_fix={"speed": 0.25, "bearing": 135.0}, now_mono=101.0)
+    assert stopped["heading"] is None
+    assert stopped["source"] == "none"
+    assert stopped["reliable"] is False
+
+    # 2. Sensor compass sample goes stale (> COMPASS_STALE_SEC) while stationary -> no stale panning
+    hp._record_compass_sample(210.0, "ip_webcam", mag_norm=42.0, now_mono=200.0)
+    live_sensor = hp.get_heading(gps_fix={"speed": 0.1, "bearing": 90.0}, now_mono=201.0)
+    assert live_sensor["source"] == "ip_webcam" and live_sensor["reliable"] is True
+
+    stale_sensor = hp.get_heading(gps_fix={"speed": 0.1, "bearing": 90.0}, now_mono=205.0)
+    assert stale_sensor["heading"] is None
+    assert stale_sensor["source"] == "none"
+    assert stale_sensor["reliable"] is False
+
+    # 3. "Compass not available." announced ONCE
+    assert hp.consume_unavailable_hint(heading_info=stale_sensor) == "Compass not available."
+    assert hp.consume_unavailable_hint(heading_info=stale_sensor) is None
+
+    # 4. AudioBeacon plays centered ticks ONLY when no reliable heading (never pans using stale heading)
+    beacon = AudioBeacon()
+    beacon.update_state(
+        active=True,
+        enabled=True,
+        user_heading=stale_sensor["heading"],
+        heading_reliable=stale_sensor["reliable"],
+        waypoint_bearing=90.0,  # would pan hard right if a stale/0 deg heading were guessed
+        dist_to_turn_m=15.0,
+        hazard_active=False,
+        speaking=False,
+    )
+    tick1 = beacon.step(now_mono=10.0, play_audio=False)
+    assert tick1 is not None
+    assert tick1["region"] == "center"
+    assert tick1["pan"] == 0.0
+    assert tick1["left_gain"] == tick1["right_gain"]
+    assert tick1["behind"] is False
+    assert tick1["heading_reliable"] is False
+
+    # Even if an accidental stale numeric user_heading is passed alongside heading_reliable=False, still centered
+    beacon.update_state(
+        active=True,
+        enabled=True,
+        user_heading=270.0,
+        heading_reliable=False,
+        waypoint_bearing=90.0,
+        dist_to_turn_m=15.0,
+        hazard_active=False,
+        speaking=False,
+    )
+    tick2 = beacon.step(now_mono=12.0, play_audio=False)
+    assert tick2 is not None
+    assert tick2["region"] == "center"
+    assert tick2["pan"] == 0.0
+    assert tick2["left_gain"] == tick2["right_gain"]
+    assert tick2["behind"] is False
+    assert tick2["heading_reliable"] is False

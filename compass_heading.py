@@ -22,6 +22,7 @@ import urllib.request
 
 COMPASS_STALE_SEC = 3.0
 GPS_FALLBACK_MIN_SPEED_MPS = 0.7
+GPS_HEADING_STALE_SEC = 4.0
 SMOOTH_WINDOW_SAMPLES = 6
 UNSTABLE_RESULTANT_THRESHOLD = 0.75
 MIN_EARTH_MAG_UT = 15.0
@@ -275,6 +276,7 @@ class HeadingProvider:
         self._gps_mono = -1e9
         self._compass_unstable = False
         self._hint_spoken = False
+        self._unavailable_spoken = False
         self._termux_disabled_until = 0.0
         self._running = False
         self._thread = None
@@ -435,11 +437,16 @@ class HeadingProvider:
         spd = fix.get("speed")
         brg = fix.get("bearing")
         now = time.monotonic() if now_mono is None else float(now_mono)
-        if spd is not None and float(spd) > GPS_FALLBACK_MIN_SPEED_MPS and brg is not None:
-            with self._lock:
+        with self._lock:
+            if spd is not None and float(spd) > GPS_FALLBACK_MIN_SPEED_MPS and brg is not None:
                 self._gps_heading = float(brg) % 360.0
                 self._gps_speed = float(spd)
                 self._gps_mono = now
+            else:
+                # Speed below threshold (or missing speed/bearing): clear cached GPS heading so we never pan with a stale one.
+                self._gps_heading = None
+                self._gps_speed = float(spd) if spd is not None else 0.0
+                self._gps_mono = -1e9
 
     def get_heading(self, gps_fix=None, now_mono=None):
         """
@@ -448,6 +455,7 @@ class HeadingProvider:
             "heading": float_deg_or_None,
             "source": "ip_webcam" | "termux_sensor" | "gps" | "none",
             "unstable": bool,
+            "reliable": bool,
             "age_s": float_or_None,
           }
         """
@@ -464,19 +472,22 @@ class HeadingProvider:
                     "heading": smoothed,
                     "source": self._last_source,
                     "unstable": bool(self._compass_unstable),
+                    "reliable": True,
                     "age_s": age_s,
                 }
-            if self._gps_heading is not None and (now - self._gps_mono) <= 10.0:
+            if self._gps_heading is not None and (now - self._gps_mono) <= GPS_HEADING_STALE_SEC:
                 return {
                     "heading": self._gps_heading,
                     "source": "gps",
                     "unstable": False,
+                    "reliable": True,
                     "age_s": max(0.0, now - self._gps_mono),
                 }
             return {
                 "heading": None,
                 "source": "none",
                 "unstable": False,
+                "reliable": False,
                 "age_s": None,
             }
 
@@ -487,3 +498,19 @@ class HeadingProvider:
                 self._hint_spoken = True
                 return "Compass readings are unstable. Calibrate compass."
             return None
+
+    def consume_unavailable_hint(self, gps_fix=None, now_mono=None, heading_info=None):
+        """Return 'Compass not available.' once when neither sensor compass nor >0.7 m/s GPS heading is available."""
+        info = heading_info if heading_info is not None else self.get_heading(gps_fix=gps_fix, now_mono=now_mono)
+        reliable = bool(info.get("reliable", info.get("heading") is not None))
+        if not reliable:
+            with self._lock:
+                if not self._unavailable_spoken:
+                    self._unavailable_spoken = True
+                    return "Compass not available."
+        return None
+
+    def reset_unavailable_hint(self):
+        """Allow the one-time 'Compass not available.' announcement to fire again on a new session."""
+        with self._lock:
+            self._unavailable_spoken = False

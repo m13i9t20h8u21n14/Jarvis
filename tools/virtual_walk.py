@@ -261,6 +261,7 @@ class VirtualWalkerState:
         self.rng = random.Random(seed)
 
         self.heading_source_label = "keyboard" if self.heading_mode == "keyboard" else "phone: connecting..."
+        self.heading_reliable = self.heading_mode == "keyboard"
         self.compass_unstable = False
         self.last_fix_lat = float(lat)
         self.last_fix_lon = float(lon)
@@ -305,14 +306,17 @@ class VirtualWalkerState:
         self.heading_deg = rotate_heading(self.heading_deg, delta_deg)
         return True, self.heading_deg
 
-    def set_phone_heading(self, heading_deg, source=None, unstable=False):
+    def set_phone_heading(self, heading_deg, source=None, unstable=False, reliable=None):
         """Inject live phone compass heading when --heading phone is active."""
         self.compass_unstable = bool(unstable)
         if source:
             self.heading_source_label = f"phone: {source}"
-        if self.heading_mode == "phone" and heading_deg is not None:
-            self.heading_deg = float(heading_deg) % 360.0
-            return True
+        if self.heading_mode == "phone":
+            is_rel = (heading_deg is not None) if reliable is None else (bool(reliable) and heading_deg is not None)
+            self.heading_reliable = bool(is_rel)
+            if is_rel and heading_deg is not None:
+                self.heading_deg = float(heading_deg) % 360.0
+                return True
         return False
 
     def build_post_fix(self, wall_time=None, mono_time=None):
@@ -721,13 +725,21 @@ class VirtualWalkRunner:
             return None
         info = self.heading_provider.get_heading(gps_fix=None)
         unstable_hint = self.heading_provider.consume_unstable_hint()
+        rel = bool(info.get("reliable", info.get("heading") is not None))
         self.state.set_phone_heading(
             info.get("heading"),
             source=info.get("source"),
             unstable=bool(info.get("unstable")),
+            reliable=rel,
         )
         if unstable_hint:
             self._emit_speech(unstable_hint)
+        if self.nav is not None and getattr(self.nav, "active", False):
+            consume_unavail = getattr(self.heading_provider, "consume_unavailable_hint", None)
+            if callable(consume_unavail):
+                unavail_hint = consume_unavail(heading_info=info)
+                if unavail_hint:
+                    self._emit_speech(unavail_hint)
         return info.get("heading")
 
     def handle_command_item(self, raw_payload, from_voice=False, now=None):
@@ -790,7 +802,7 @@ class VirtualWalkRunner:
         events = self.nav.update(
             cur_loc,
             hazard_active=False,
-            heading=self.state.heading_deg,
+            heading=self.state.heading_deg if self.state.heading_reliable else None,
         )
         for ev_type, nav_msg, _allow_net in events:
             if ev_type == "align_beep":
@@ -804,7 +816,8 @@ class VirtualWalkRunner:
                     self.audio_beacon.update_state(
                         active=True,
                         enabled=True,
-                        user_heading=self.state.heading_deg,
+                        user_heading=self.state.heading_deg if self.state.heading_reliable else None,
+                        heading_reliable=self.state.heading_reliable,
                         user_lat=self.state.lat,
                         user_lon=self.state.lon,
                         waypoint_lat=wp["lat"],

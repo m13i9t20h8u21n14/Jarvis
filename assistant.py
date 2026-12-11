@@ -686,6 +686,7 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
         "Waiting for GPS.",
         "GPS signal too weak. Move to open sky and try again.",
         "Compass readings are unstable. Calibrate compass.",
+        "Compass not available.",
         "Navigation is only available inside Siddaganga Mutt.",
         "Navigation is only available inside Siddaganga Institute of Technology.",
         "You have left Siddaganga Mutt.",
@@ -1823,9 +1824,14 @@ def main():
             acc_cap = route_optimizer.start_max_accuracy_m if is_pending_only else route_optimizer.max_fix_accuracy_m
             cur_loc = get_best_recent_location(max_accuracy_m=acc_cap)
             h_info = heading_provider.get_heading(gps_fix=cur_loc)
+            heading_ok = bool(h_info.get("reliable", h_info.get("heading") is not None))
             unstable_hint = heading_provider.consume_unstable_hint()
             if unstable_hint:
                 speak(unstable_hint, allow_network=False, priority=PRIORITY_NAV)
+            if navigator.active:
+                unavail_hint = heading_provider.consume_unavailable_hint(heading_info=h_info)
+                if unavail_hint:
+                    speak(unavail_hint, allow_network=False, priority=PRIORITY_NAV)
             hazard_active = (is_speaking and current_tts_priority == PRIORITY_HAZARD) or (
                 (time.time() - last_hazard_spoken_time) < 1.5
             )
@@ -1837,7 +1843,7 @@ def main():
             nav_events = navigator.update(
                 cur_loc,
                 hazard_active=hazard_active,
-                heading=h_info.get("heading"),
+                heading=h_info.get("heading") if heading_ok else None,
             )
             for ev_type, nav_msg, _nav_allow_net in nav_events:
                 if ev_type == "align_beep":
@@ -1850,7 +1856,8 @@ def main():
                     audio_beacon.update_state(
                         active=True,
                         enabled=True,
-                        user_heading=h_info.get("heading"),
+                        user_heading=h_info.get("heading") if heading_ok else None,
+                        heading_reliable=heading_ok,
                         user_lat=cur_loc.lat,
                         user_lon=cur_loc.lon,
                         waypoint_lat=wp["lat"],
