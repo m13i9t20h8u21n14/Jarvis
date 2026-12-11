@@ -232,3 +232,30 @@ def test_compass_and_camera_and_mic_vosk_and_tts_cache():
     )
     assert "NOT READY - Things to fix:" in report_bad
     assert "1. Compass (/sensors.json):" in report_bad
+
+
+def test_run_preflight_end_to_end_ready_and_not_ready(capsys):
+    args = preflight.parse_args(["--campus", "siddaganga_mutt"])
+    ok_runners = {
+        "adb": lambda **_k: preflight.CheckResult("ADB & Reverse", True, "ok", meta={"adb_path": "adb.exe", "serial": "D1"}),
+        "gps": lambda **_k: preflight.CheckResult("Live GPS & Clock", True, "ok", meta={"fix": {"lat": 13.322, "lon": 77.146}}),
+        "geofence": lambda *_a, **_k: preflight.CheckResult("Campus Geofence", True, "Inside Siddaganga Mutt"),
+        "compass": lambda *_a, **_k: preflight.CheckResult("Compass (/sensors.json)", True, "changing"),
+        "camera": lambda *_a, **_k: preflight.CheckResult("Camera Stream", True, "HTTP 200"),
+        "mic_vosk": lambda **_k: preflight.CheckResult("Microphone & Vosk", True, "headset + Vosk loaded"),
+        "tts_cache": lambda *_a, **_k: preflight.CheckResult("TTS Cache", True, "1483/1483"),
+    }
+    all_ok, results, cf = preflight.run_preflight(args, runners=ok_runners)
+    assert all_ok is True and len(results) == 7 and cf["key"] == "siddaganga_mutt"
+    txt_ok = preflight.format_preflight_report(all_ok, results, cf)
+    assert txt_ok.splitlines()[-1] == "READY"
+
+    with mock.patch.object(preflight, "run_preflight", return_value=(False, [
+        preflight.CheckResult("ADB & Reverse", False, "disconnected", fix_hint="Plug in USB"),
+        preflight.CheckResult("TTS Cache", True, "complete"),
+    ], cf)):
+        rc = preflight.main(["--campus", "siddaganga_mutt"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "[FAIL] ADB & Reverse" in out and "Plug in USB" in out
+    assert "NOT READY - Things to fix:" in out
