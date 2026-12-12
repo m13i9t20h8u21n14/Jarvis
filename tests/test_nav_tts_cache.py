@@ -230,3 +230,113 @@ def test_tts_loop_uses_cache_and_falls_back_to_pyttsx3_only_outside_set(tmp_path
     mock_edge.assert_not_called()
     fake_offline.say.assert_called_once_with("onto Uncached Campus Road.")
     fake_offline.runAndWait.assert_called_once()
+
+
+def test_tts_playback_lock_interrupts_pyttsx3_and_logs_fallback_csv(tmp_path):
+    """
+    Verify:
+      1. pygame and pyttsx3 share tts_playback_lock so neither overlaps the other.
+      2. PRIORITY_HAZARD interrupts an active pyttsx3 utterance via offline_engine.stop().
+      3. Every pyttsx3 fallback logs (time, phrase, reason) to tts_fallback.csv.
+      4. Field-test missed confirmation/drift phrases exist in alert vocabulary and tts_cache/.
+    """
+    import csv
+    import threading
+    import time
+
+    cached_phrase = "Continue straight."
+    cached_path = assistant.get_tts_cache_path(cached_phrase, cache_dir=str(tmp_path))
+    with open(cached_path, "wb") as f:
+        f.write(b"fake-mp3")
+
+    fallback_csv = tmp_path / "tts_fallback.csv"
+    active_engines = []
+    overlap_detected = []
+    state_lock = threading.Lock()
+
+    fake_offline = mock.MagicMock()
+    fake_offline.getProperty.return_value = []
+    stopped_event = threading.Event()
+
+    def fake_stop():
+        stopped_event.set()
+
+    def fake_run_and_wait():
+        with state_lock:
+            active_engines.append("pyttsx3")
+            if "pygame" in active_engines:
+                overlap_detected.append("pyttsx3_during_pygame")
+        stopped_event.wait(timeout=0.05)
+        with state_lock:
+            active_engines.remove("pyttsx3")
+
+    def fake_music_play():
+        with state_lock:
+            active_engines.append("pygame")
+            if "pyttsx3" in active_engines:
+                overlap_detected.append("pygame_during_pyttsx3")
+        time.sleep(0.03)
+        with state_lock:
+            active_engines.remove("pygame")
+        assistant.quit_flag = True
+
+    fake_offline.stop.side_effect = fake_stop
+    fake_offline.runAndWait.side_effect = fake_run_and_wait
+    fake_pyttsx3 = mock.MagicMock()
+    fake_pyttsx3.init.return_value = fake_offline
+
+    orig_get_cache_path = assistant.get_tts_cache_path
+    orig_play_pyttsx3 = assistant._play_pyttsx3_locked
+
+    def spy_play_pyttsx3(eng, txt, enq, reason="cache_miss", log_path=None):
+        return orig_play_pyttsx3(eng, txt, enq, reason=reason, log_path=str(fallback_csv))
+
+    assistant.quit_flag = False
+    _drain_tts_queue()
+
+    with mock.patch.dict(sys.modules, {"pyttsx3": fake_pyttsx3}), \
+         mock.patch.object(assistant, "get_tts_cache_path", side_effect=lambda t: orig_get_cache_path(t, cache_dir=str(tmp_path))), \
+         mock.patch.object(assistant, "_play_pyttsx3_locked", side_effect=spy_play_pyttsx3), \
+         mock.patch.object(assistant.pygame.mixer.music, "load"), \
+         mock.patch.object(assistant.pygame.mixer.music, "play", side_effect=fake_music_play), \
+         mock.patch.object(assistant.pygame.mixer.music, "get_busy", return_value=False), \
+         mock.patch.object(assistant.pygame.mixer.music, "unload"):
+        # Uncached phrase triggers pyttsx3 + fallback CSV, followed by cached phrase under lock
+        assistant._enqueue_tts("Some uncached custom line.", allow_network=False, priority=assistant.PRIORITY_NAV)
+        assistant._enqueue_tts(cached_phrase, allow_network=False, priority=assistant.PRIORITY_NAV)
+        try:
+            assistant.tts_loop()
+        finally:
+            assistant.quit_flag = False
+
+    assert overlap_detected == [], f"Simultaneous voice overlap detected: {overlap_detected}"
+    assert fallback_csv.exists()
+    with open(fallback_csv, "r", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["time", "phrase", "reason"]
+    assert rows[1][1] == "Some uncached custom line." and rows[1][2] == "cache_miss"
+
+    # Hazard interruption stops active pyttsx3 engine cleanly
+    interrupted_offline = mock.MagicMock()
+    assistant._active_offline_engine = interrupted_offline
+    assistant.is_speaking = True
+    assistant.current_tts_priority = assistant.PRIORITY_NAV
+    try:
+        assistant.speak("Stop, wall ahead, 2 steps.", allow_network=False, priority=assistant.PRIORITY_HAZARD)
+        interrupted_offline.stop.assert_called_once()
+    finally:
+        assistant._active_offline_engine = None
+        assistant.is_speaking = False
+        assistant.current_tts_priority = 99
+        _drain_tts_queue()
+
+    # Added field-test phrases must be present in alert vocabulary
+    vocab = set(assistant.build_alert_vocabulary(assistant.APP_CONFIG))
+    for expected in (
+        "Did you mean city library? Say yes or no.",
+        "Did you mean beacon on? Say yes or no.",
+        "Drifting right. Step left.",
+        "Drifting left. Step right.",
+        "Walk twenty steps and say done.",
+    ):
+        assert expected in vocab, expected

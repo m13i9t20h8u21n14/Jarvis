@@ -13,6 +13,7 @@ import math
 import queue
 import urllib.request
 import asyncio
+import csv
 import heapq
 import tempfile
 import edge_tts
@@ -584,10 +585,14 @@ PRIORITY_HAZARD = 0
 PRIORITY_SYSTEM = 1
 PRIORITY_NAV = 2
 TTS_CACHE_DIR = "tts_cache"
+DEFAULT_TTS_FALLBACK_LOG_PATH = os.path.join("logs", "tts_fallback.csv")
 EDGE_TTS_VOICE = "en-US-JennyNeural"
 EDGE_TTS_RATE = "+25%"
 tts_queue = queue.PriorityQueue()
 _tts_seq = count()
+tts_playback_lock = threading.Lock()
+_tts_fallback_log_lock = threading.Lock()
+_active_offline_engine = None
 current_tts_priority = 99
 last_hazard_spoken_time = 0.0
 _voice_listening_lock = threading.Lock()
@@ -650,6 +655,31 @@ def _load_spoken_destinations(destinations_path="destinations.json"):
         return out
     except Exception as exc:
         print(f"[TTS Cache] Failed reading destinations from '{destinations_path}': {exc}")
+        return []
+
+
+def _load_destination_aliases(destinations_path="destinations.json"):
+    """Load lowercase destination aliases (e.g. 'city library', 'dining') from destinations.json."""
+    if not destinations_path or not os.path.exists(destinations_path):
+        resolved = os.path.join(os.path.dirname(os.path.abspath(__file__)), "destinations.json")
+        if os.path.exists(resolved):
+            destinations_path = resolved
+        else:
+            return []
+    try:
+        with open(destinations_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw_list = data.get("destinations", []) if isinstance(data, dict) else data
+        aliases = []
+        seen = set()
+        for item in raw_list:
+            for a in item.get("aliases", []):
+                clean = " ".join(str(a or "").strip().lower().split())
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    aliases.append(clean)
+        return aliases
+    except Exception:
         return []
 
 
@@ -773,6 +803,22 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
             phrases.add(f"Passing {lm_ref} on your right.")
             phrases.add(f"Passing {lm_ref} ahead.")
     phrases.add("Say the place name again.")
+
+    for cmd in (
+        "where am i",
+        "how far",
+        "repeat",
+        "stop navigation",
+        "list places",
+        "beacon on",
+        "beacon off",
+        "callouts on",
+        "callouts off",
+    ):
+        phrases.add(f"Did you mean {cmd}? Say yes or no.")
+
+    for alias in _load_destination_aliases(destinations_path):
+        phrases.add(f"Did you mean {alias}? Say yes or no.")
 
     if spoken_dests:
         names = ", ".join(b for b, _w in spoken_dests)
@@ -988,14 +1034,19 @@ def build_alert_vocabulary(config_data, class_names=None, destinations_path=None
         "Sidewalk curves right ahead.",
         "Drifting right.",
         "Step left.",
+        "Drifting right. Step left.",
         "Drifting left.",
         "Step right.",
+        "Drifting left. Step right.",
         "Indoor mode.",
         "Outdoor mode.",
         "Mode switch error.",
         "Location not available.",
         "Microphone not available.",
         "I didn't catch that.",
+        "Walk twenty steps and say done.",
+        "Calibration failed, try again on a straight road.",
+        "Camera is disabled in no-camera mode.",
         "Yes, sir?",
         "Shutting down.",
         "Goodbye, sir.",
@@ -1203,6 +1254,45 @@ def is_safety_never_stale_phrase(text):
     return norm in SAFETY_NEVER_STALE_PHRASES
 
 
+def log_tts_fallback(phrase, reason="cache_miss", log_path=DEFAULT_TTS_FALLBACK_LOG_PATH):
+    """Append a phrase that fell back to pyttsx3 into logs/tts_fallback.csv."""
+    clean_phrase = " ".join(str(phrase or "").strip().split())
+    if not clean_phrase:
+        return
+    try:
+        with _tts_fallback_log_lock:
+            parent = os.path.dirname(os.path.abspath(log_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            needs_header = (not os.path.exists(log_path)) or os.path.getsize(log_path) == 0
+            with open(log_path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                if needs_header:
+                    writer.writerow(["time", "phrase", "reason"])
+                writer.writerow([
+                    datetime.now().isoformat(timespec="milliseconds"),
+                    clean_phrase,
+                    str(reason or "cache_miss"),
+                ])
+    except Exception as exc:
+        print(f"[TTS Fallback Log Error]: {exc}")
+
+
+def stop_active_tts_playback():
+    """Interrupt whichever TTS engine (pygame or pyttsx3) is currently speaking."""
+    try:
+        if pygame.mixer.music.get_busy():
+            pygame.mixer.music.stop()
+    except Exception:
+        pass
+    eng = _active_offline_engine
+    if eng is not None:
+        try:
+            eng.stop()
+        except Exception:
+            pass
+
+
 def handle_empty_voice_command(tx_info=None):
     """Speak a helpful suggestion + 3-failure tip when a voice utterance is not matched."""
     info = tx_info if isinstance(tx_info, dict) else {}
@@ -1236,11 +1326,7 @@ def speak(text, allow_network=True, priority=PRIORITY_SYSTEM):
     if int(priority) == PRIORITY_HAZARD:
         drop_non_hazard_tts()
         if is_speaking and current_tts_priority != PRIORITY_HAZARD:
-            try:
-                if pygame.mixer.music.get_busy():
-                    pygame.mixer.music.stop()
-            except Exception:
-                pass
+            stop_active_tts_playback()
 
     print(f"\nJarvis: {full_norm}")
 
@@ -1264,9 +1350,8 @@ def clear_tts_queue():
             tts_queue.get_nowait()
         except queue.Empty:
             break
-    # Stop whatever is currently playing right now
-    if pygame.mixer.music.get_busy():
-        pygame.mixer.music.stop()
+    # Stop whichever voice (pygame or pyttsx3) is currently playing right now
+    stop_active_tts_playback()
 
 
 def has_queued_hazard(tts_q=None):
@@ -1298,11 +1383,7 @@ def prepare_tts_for_wake(max_wait_s=2.0):
     drop_non_hazard_tts()
 
     if is_speaking and current_tts_priority != PRIORITY_HAZARD:
-        try:
-            if pygame.mixer.music.get_busy():
-                pygame.mixer.music.stop()
-        except Exception:
-            pass
+        stop_active_tts_playback()
 
     deadline = time.monotonic() + float(max_wait_s)
     while time.monotonic() < deadline:
@@ -1418,8 +1499,39 @@ def connect_camera_with_retry(
 
     return None
 
+def _play_pygame_audio_locked(audio_path, text_to_speak, enqueued_at, label="CACHE"):
+    """Play an audio file via pygame under the single shared tts_playback_lock."""
+    with tts_playback_lock:
+        if quit_flag:
+            return
+        pygame.mixer.music.load(audio_path)
+        pygame.mixer.music.play()
+        if enqueued_at is not None:
+            tts_ms = (time.perf_counter() - enqueued_at) * 1000.0
+            print(f"[TTS Latency] {tts_ms:.1f} ms [{label}] -> \"{text_to_speak}\"")
+        while pygame.mixer.music.get_busy() and not quit_flag:
+            time.sleep(0.02)
+        pygame.mixer.music.unload()
+
+
+def _play_pyttsx3_locked(offline_engine, text_to_speak, enqueued_at, reason="cache_miss", log_path=DEFAULT_TTS_FALLBACK_LOG_PATH):
+    """Log fallback phrase to logs/tts_fallback.csv and speak via pyttsx3 under tts_playback_lock."""
+    log_tts_fallback(text_to_speak, reason=reason, log_path=log_path)
+    if not offline_engine:
+        print(f"[TTS Cache Miss - Offline]: {text_to_speak}")
+        return
+    with tts_playback_lock:
+        if quit_flag:
+            return
+        if enqueued_at is not None:
+            tts_ms = (time.perf_counter() - enqueued_at) * 1000.0
+            print(f"[TTS Latency] {tts_ms:.1f} ms [PYTTSX3] -> \"{text_to_speak}\"")
+        offline_engine.say(text_to_speak)
+        offline_engine.runAndWait()
+
+
 def tts_loop():
-    global quit_flag, is_speaking, current_tts_priority
+    global quit_flag, is_speaking, current_tts_priority, _active_offline_engine
 
     # Initialize offline fallback engine (for when internet drops)
     try:
@@ -1429,109 +1541,89 @@ def tts_loop():
         if len(voices) > 1:
             offline_engine.setProperty('voice', voices[1].id)
         offline_engine.setProperty('rate', 175)
-    except:
+    except Exception:
         offline_engine = None
+    _active_offline_engine = offline_engine
 
-    while not quit_flag:
-        try:
-            item = tts_queue.get(timeout=0.05)
-            if isinstance(item, tuple) and len(item) == 5:
-                item_priority, _seq, text_to_speak, enqueued_at, allow_network = item
-            elif isinstance(item, tuple) and len(item) == 3:
-                text_to_speak, enqueued_at, allow_network = item
-                item_priority = PRIORITY_SYSTEM
-            elif isinstance(item, tuple):
-                text_to_speak, enqueued_at = item
-                allow_network = True
-                item_priority = PRIORITY_SYSTEM
-            else:
-                text_to_speak, enqueued_at, allow_network, item_priority = item, None, True, PRIORITY_SYSTEM
-
-            if item_priority == PRIORITY_HAZARD and enqueued_at is not None and not is_safety_never_stale_phrase(text_to_speak):
-                age_s = time.perf_counter() - enqueued_at
-                if age_s > 2.0:
-                    print(f"[TTS Drop Stale Hazard] age={age_s:.2f}s -> \"{text_to_speak}\"")
-                    continue
-
-            if item_priority == PRIORITY_NAV and enqueued_at is not None:
-                age_s = time.perf_counter() - enqueued_at
-                if age_s > 3.0:
-                    print(f"[TTS Drop Stale Nav] age={age_s:.2f}s -> \"{text_to_speak}\"")
-                    continue
-
-            current_tts_priority = item_priority
-            is_speaking = True
-
-            cache_path = get_tts_cache_path(text_to_speak)
-            if os.path.exists(cache_path) and os.path.getsize(cache_path) > 0:
-                try:
-                    pygame.mixer.music.load(cache_path)
-                    pygame.mixer.music.play()
-                    if enqueued_at is not None:
-                        tts_ms = (time.perf_counter() - enqueued_at) * 1000.0
-                        print(f"[TTS Latency] {tts_ms:.1f} ms [CACHE] -> \"{text_to_speak}\"")
-                    while pygame.mixer.music.get_busy() and not quit_flag:
-                        time.sleep(0.02)
-                    pygame.mixer.music.unload()
-                except Exception as e:
-                    print(f"[TTS Cache Playback Error]: {e}")
-                current_tts_priority = 99
-                is_speaking = False
-                continue
-
-            if not allow_network:
-                if offline_engine:
-                    if enqueued_at is not None:
-                        tts_ms = (time.perf_counter() - enqueued_at) * 1000.0
-                        print(f"[TTS Latency] {tts_ms:.1f} ms [PYTTSX3] -> \"{text_to_speak}\"")
-                    offline_engine.say(text_to_speak)
-                    offline_engine.runAndWait()
+    try:
+        while not quit_flag:
+            try:
+                item = tts_queue.get(timeout=0.05)
+                if isinstance(item, tuple) and len(item) == 5:
+                    item_priority, _seq, text_to_speak, enqueued_at, allow_network = item
+                elif isinstance(item, tuple) and len(item) == 3:
+                    text_to_speak, enqueued_at, allow_network = item
+                    item_priority = PRIORITY_SYSTEM
+                elif isinstance(item, tuple):
+                    text_to_speak, enqueued_at = item
+                    allow_network = True
+                    item_priority = PRIORITY_SYSTEM
                 else:
-                    print(f"[TTS Cache Miss - Offline]: {text_to_speak}")
+                    text_to_speak, enqueued_at, allow_network, item_priority = item, None, True, PRIORITY_SYSTEM
+
+                if item_priority == PRIORITY_HAZARD and enqueued_at is not None and not is_safety_never_stale_phrase(text_to_speak):
+                    age_s = time.perf_counter() - enqueued_at
+                    if age_s > 2.0:
+                        print(f"[TTS Drop Stale Hazard] age={age_s:.2f}s -> \"{text_to_speak}\"")
+                        continue
+
+                if item_priority == PRIORITY_NAV and enqueued_at is not None:
+                    age_s = time.perf_counter() - enqueued_at
+                    if age_s > 3.0:
+                        print(f"[TTS Drop Stale Nav] age={age_s:.2f}s -> \"{text_to_speak}\"")
+                        continue
+
+                current_tts_priority = item_priority
+                is_speaking = True
+
+                cache_path = get_tts_cache_path(text_to_speak)
+                if os.path.exists(cache_path) and os.path.getsize(cache_path) > 0:
+                    try:
+                        _play_pygame_audio_locked(cache_path, text_to_speak, enqueued_at, label="CACHE")
+                    except Exception as e:
+                        print(f"[TTS Cache Playback Error]: {e}")
+                    current_tts_priority = 99
+                    is_speaking = False
+                    continue
+
+                if not allow_network:
+                    _play_pyttsx3_locked(offline_engine, text_to_speak, enqueued_at, reason="cache_miss")
+                    current_tts_priority = 99
+                    is_speaking = False
+                    continue
+
+                async def generate_and_play():
+                    communicate = edge_tts.Communicate(text_to_speak, EDGE_TTS_VOICE, rate=EDGE_TTS_RATE)
+
+                    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+                    temp_file.close()
+
+                    try:
+                        await communicate.save(temp_file.name)
+                        _play_pygame_audio_locked(temp_file.name, text_to_speak, enqueued_at, label="LIVE")
+                    except Exception as e:
+                        print(f"[Edge TTS Error]: {e}")
+                        print("[System]: Network dropped. Falling back to offline voice engine.")
+                        _play_pyttsx3_locked(offline_engine, text_to_speak, enqueued_at, reason="network_fallback")
+                    finally:
+                        try:
+                            os.remove(temp_file.name)
+                        except Exception:
+                            pass
+
+                asyncio.run(generate_and_play())
                 current_tts_priority = 99
                 is_speaking = False
-                continue
-            
-            async def generate_and_play():
-                communicate = edge_tts.Communicate(text_to_speak, EDGE_TTS_VOICE, rate=EDGE_TTS_RATE)
-                
-                temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-                temp_file.close()
-                
-                try:
-                    await communicate.save(temp_file.name)
-                    
-                    pygame.mixer.music.load(temp_file.name)
-                    pygame.mixer.music.play()
-                    if enqueued_at is not None:
-                        tts_ms = (time.perf_counter() - enqueued_at) * 1000.0
-                        print(f"[TTS Latency] {tts_ms:.1f} ms [LIVE] -> \"{text_to_speak}\"")
-                    
-                    while pygame.mixer.music.get_busy() and not quit_flag:
-                        time.sleep(0.02)
-                        
-                    pygame.mixer.music.unload()
-                except Exception as e:
-                    print(f"[Edge TTS Error]: {e}")
-                    print("[System]: Network dropped. Falling back to offline voice engine.")
-                    if offline_engine:
-                        offline_engine.say(text_to_speak)
-                        offline_engine.runAndWait()
-                finally:
-                    try:
-                        os.remove(temp_file.name)
-                    except:
-                        pass
-
-            asyncio.run(generate_and_play())
-            current_tts_priority = 99
-            is_speaking = False
-        except queue.Empty:
-            pass
-        except Exception as e:
-            print(f"[TTS Error]: {e}")
-            current_tts_priority = 99
-            is_speaking = False
+            except queue.Empty:
+                pass
+            except Exception as e:
+                print(f"[TTS Error]: {e}")
+                current_tts_priority = 99
+                is_speaking = False
+    finally:
+        _active_offline_engine = None
+        current_tts_priority = 99
+        is_speaking = False
 
 def listen_loop(voice_engine=None):
     global quit_flag, question_queue
