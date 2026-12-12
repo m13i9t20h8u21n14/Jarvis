@@ -175,3 +175,26 @@ def test_campus_graph_generated_and_recorded_paths_kept(tmp_path):
                                   route_optimizer=ro)
     assert payload["metadata"]["custom_edges"] == 1
     assert any(e.get("custom") for e in json.loads(out.read_text(encoding="utf-8"))["edges"])
+
+
+def test_stale_fix_says_phone_not_sending_vs_backlog():
+    import gps_receiver as gr
+
+    now = 1_000_000.0
+    # last fix received 60 s ago and nothing since: the phone stopped sending
+    msg = gr.describe_stale_fix({"received_at": now - 60.0}, age=62.0, now=now)
+    assert "NO new GPS fix received for 60s" in msg and "backlog" not in msg
+    # an old fix that was JUST received: Traccar uploading its backlog
+    msg = gr.describe_stale_fix({"received_at": now - 0.5}, age=300.0, now=now)
+    assert "backlog" in msg
+
+
+def test_uncertain_voice_match_confirms_place_by_real_name(tmp_path):
+    ro = _ro()
+    nav = _nav(ro, tmp_path)
+    kalyani = next(d for d in nav.destinations if d["spoken_name"] == "Kalyani")
+    soundalike = next((a for a in kalyani.get("vosk_aliases", []) if a), None) or kalyani["aliases"][0]
+    handled, msgs = nav.handle_command(f"go to {soundalike}", loc=None, force_confirm=True,
+                                       heard_text=f"steps to {soundalike}")
+    assert handled and msgs == ["Did you mean Kalyani? Say yes or no."]
+    assert nav.pending_confirmation["dest"]["spoken_name"] == "Kalyani"

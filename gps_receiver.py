@@ -436,11 +436,25 @@ def _explain_missing_fix(filename, max_age):
     if raw is None:
         print("[GPS Reject] no GPS fix received yet (is the bridge running and Traccar ON?)")
     elif max_age is not None and raw.age > float(max_age):
-        if raw.age > BACKLOG_AGE_SEC:
-            print(f"[GPS Reject] newest fix is OLD ({raw.age:.0f}s) - the phone is uploading saved locations "
-                  f"(Traccar backlog). Wait for it to catch up, or turn off Offline buffering in Traccar.")
-        else:
-            print(f"[GPS Reject] newest fix is {raw.age:.1f}s old (limit {float(max_age):.0f}s) - GPS updates stopped?")
+        print(describe_stale_fix(raw.fix, raw.age, max_age, now=now))
+
+
+def describe_stale_fix(fix, age, max_age=10.0, now=None):
+    """Explain an old fix: Traccar backlog (old fixes still ARRIVING) vs the phone not sending at all."""
+    now = time.time() if now is None else float(now)
+    since_rx = None
+    try:
+        if fix.get("received_at") is not None:
+            since_rx = now - float(fix["received_at"])
+    except (TypeError, ValueError, AttributeError):
+        since_rx = None
+    if since_rx is not None and since_rx <= 5.0 and age > BACKLOG_AGE_SEC:
+        return (f"[GPS Reject] newest fix is OLD ({age:.0f}s) but was just received - the phone is uploading saved "
+                f"locations (Traccar backlog). Wait for it to catch up, or turn off Offline buffering in Traccar.")
+    if since_rx is not None and since_rx > 5.0:
+        return (f"[GPS Reject] NO new GPS fix received for {since_rx:.0f}s - the phone is not sending. In Traccar: "
+                f"service ON, Interval 1, accuracy High, URL http://127.0.0.1:8081; stand under open sky.")
+    return f"[GPS Reject] newest fix is {age:.1f}s old (limit {float(max_age):.0f}s) - GPS updates stopped?"
 
 def _extract_param(params, *keys):
     """Extracts a value from a dict (which may hold scalars or lists from parse_qs)."""

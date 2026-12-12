@@ -1402,6 +1402,26 @@ class TurnByTurnNavigator:
                 return True, [msg]
 
         if force_confirm:
+            # Uncertain voice near-match. If it is a navigation command, confirm the PLACE by its real
+            # name ("Did you mean Kalyani?", a cached phrase) - never the raw soundalike alias
+            # ("go to giuliani"), which is meaningless to the user and is spoken by the robotic voice.
+            confirm_dest = None
+            nav_q = re.search(r"\b(take\s+me\s+to|go\s+to|navigate\s+to|guide\s+me\s+to)\s+(the\s+)?(.+)", q)
+            if nav_q:
+                c_status, c_match, _c_meta = match_destination_detailed(nav_q.group(3).strip(".?! "), self.destinations)
+                if c_status == "match" and c_match is not None:
+                    confirm_dest = c_match
+            if confirm_dest is not None:
+                prompt = f"Did you mean {confirm_dest['spoken_name']}? Say yes or no."
+                self.pending_confirmation = {
+                    "dest": confirm_dest,
+                    "heard_text": heard_text or q,
+                    "best_guess": confirm_dest["spoken_name"],
+                    "confidence": voice_confidence,
+                    "prompt": prompt,
+                }
+                self.logger.log("instruction", prompt, loc=loc)
+                return True, [prompt]
             prompt_phrase = q
             self.pending_confirmation = {
                 "dest": None,

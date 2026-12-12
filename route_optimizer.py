@@ -658,6 +658,15 @@ class RouteOptimizer:
             return self._reject_fix("fix timestamp is in the future (check phone clock)", fix, age)
         if float(age) > MAX_FIX_AGE_SEC:
             if float(age) > 30.0:
+                rx = fix.get("received_at")
+                try:
+                    since_rx = (now_epoch - float(rx)) if rx is not None else None
+                except (TypeError, ValueError):
+                    since_rx = None
+                if since_rx is not None and since_rx > 5.0:
+                    return self._reject_fix(
+                        f"NO new GPS fix received for {since_rx:.0f}s - the phone is not sending (check Traccar)",
+                        fix, age)
                 return self._reject_fix(
                     f"fix is OLD ({float(age):.0f}s) - phone is uploading saved locations (Traccar backlog)", fix, age)
             return self._reject_fix(f"fix too old ({float(age):.1f}s > {MAX_FIX_AGE_SEC:.0f}s)", fix, age)
