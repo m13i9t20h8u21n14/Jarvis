@@ -1828,6 +1828,14 @@ def main():
     _gps_srv, started_gps = ensure_gps_receiver(port=8081, filename=GPS_FILENAME, print_urls=False)
     if started_gps:
         print("[GPS] Started local GPS receiver on http://127.0.0.1:8081")
+        # No bridge is running: keep the USB tunnel (adb reverse) alive ourselves so Traccar can
+        # reach this receiver. Without it the phone silently buffers fixes (Traccar backlog).
+        try:
+            from tools.adb_gps_bridge import start_adb_reverse_keeper_thread
+
+            start_adb_reverse_keeper_thread(port=8081, log=lambda m: print(m, flush=True))
+        except Exception as exc:
+            print(f"[GPS] Could not start automatic USB tunnel ({exc}). Run tools/adb_gps_bridge.py.")
     else:
         print("[GPS] Existing GPS receiver detected on port 8081; reusing it.")
     

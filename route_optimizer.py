@@ -40,6 +40,10 @@ ALLOWED_WALK_HIGHWAYS = {
     "pedestrian",
 }
 
+# Start points farther than this from the nearest mapped path get an explicit
+# "walk to the path" leg (otherwise the gap counts as off-route and step counts are short).
+APPROACH_MIN_M = 3.0
+
 MIN_STEP_LENGTH_M = 0.5
 MAX_STEP_LENGTH_M = 1.0
 DEFAULT_STEP_LENGTH_M = 0.75
@@ -1020,6 +1024,31 @@ class RouteOptimizer:
                 "exit_bearing": exit_bearing,
             })
 
+        # Add the leg from the user's real position to the nearest mapped path. Without it the
+        # route starts ON the road: walking to the road looks "off-route" (false Recalculating)
+        # and every step count / turn distance is short by the user-to-road distance.
+        approach_m = float(start_snap.get("dist_m") or 0.0)
+        if approach_m >= APPROACH_MIN_M and segments:
+            a_lat, a_lon = float(start_lat), float(start_lon)
+            b_lat, b_lon = float(start_snap["lat"]), float(start_snap["lon"])
+            appr_bearing = self.bearing(a_lat, a_lon, b_lat, b_lon)
+            segments.insert(0, {
+                "from_node": "start",
+                "to_node": start_vnode,
+                "from_coords": (a_lat, a_lon),
+                "to_coords": (b_lat, b_lon),
+                "name": "Unnamed",
+                "highway": "approach",
+                "length_m": approach_m,
+                "penalty": 1.0,
+                "bearing": appr_bearing,
+                "entry_bearing": appr_bearing,
+                "exit_bearing": appr_bearing,
+                "is_approach": True,
+            })
+            polyline_coords.insert(0, (a_lat, a_lon))
+            total_road_m += approach_m
+
         # Build concise walking instructions grouped by road name / turn angle
         instructions = []
         if segments:
@@ -1114,6 +1143,7 @@ class RouteOptimizer:
             "network_end_lat": end_snap["lat"],
             "network_end_lon": end_snap["lon"],
             "road_distance_m": total_road_m,
+            "approach_m": approach_m if approach_m >= APPROACH_MIN_M else 0.0,
             "last_leg_m": last_leg_m,
             "last_leg_bearing": last_leg_bearing,
             "last_leg_instruction": last_leg_msg,

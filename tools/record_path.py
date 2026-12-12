@@ -302,6 +302,9 @@ def main(argv=None):
 
     files = get_campus_files(campus=args.campus)
     graph_path = args.graph_file or files["graph_file"]
+    from tools.export_campus_graph import ensure_campus_graph
+
+    ensure_campus_graph(graph_path, files["osm_file"], files["destinations_file"])
 
     stop_event = threading.Event()
 

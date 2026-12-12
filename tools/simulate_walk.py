@@ -432,10 +432,14 @@ def run_simulation(
 ):
     graph_path = str(graph_path or (PROJECT_ROOT / "campus_graph.json"))
     destinations_path = str(destinations_path or (PROJECT_ROOT / "destinations.json"))
+    osm_path = PROJECT_ROOT / ("college.osm" if os.path.basename(graph_path).startswith("college") else "siddaganga.osm")
+
+    ro = RouteOptimizer(osm_file=str(osm_path))
+    from tools.export_campus_graph import ensure_campus_graph
+
+    ensure_campus_graph(graph_path, osm_path, destinations_path, route_optimizer=ro)
     with open(graph_path, "r", encoding="utf-8") as f:
         campus_graph = json.load(f)
-
-    ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "siddaganga.osm"))
     destinations = load_destinations(destinations_path, route_optimizer=ro)
     start_coords = _resolve_start(start, campus_graph)
 

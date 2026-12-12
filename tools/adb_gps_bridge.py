@@ -151,6 +151,133 @@ def check_phone_clock_skew(adb_path, serial, max_skew_sec=5.0, timeout=5.0):
     return delta_s
 
 
+def adb_start_server(adb_path, timeout=20.0):
+    """Start the adb background server once (the first `adb devices` can otherwise time out)."""
+    try:
+        subprocess.run([adb_path, "start-server"], capture_output=True, text=True, timeout=timeout)
+        return True
+    except Exception as exc:
+        print(f"[ADB] Could not start adb server: {exc}", flush=True)
+        return False
+
+
+class AdbReverseKeeper:
+    """Keep `adb reverse tcp:<port> tcp:<port>` alive without false 'disconnected' alarms.
+
+    - adb commands get a generous timeout (Windows adb is often slow).
+    - A disconnect is only declared after FAILURES_BEFORE_DISCONNECT failed checks in a row.
+    - When connected, the phone is re-checked every CONNECTED_CHECK_SEC (not every 2 s).
+    - The reverse rule is re-applied whenever the phone (re)appears.
+    """
+
+    ADB_TIMEOUT_SEC = 15.0
+    FAILURES_BEFORE_DISCONNECT = 3
+    CONNECTED_CHECK_SEC = 5.0
+    DISCONNECTED_CHECK_SEC = 2.0
+
+    def __init__(self, adb_path, port=8081, device=None, log=print,
+                 list_devices_fn=None, reverse_fn=None, skew_fn=None):
+        self.adb_path = adb_path
+        self.port = int(port)
+        self.device = device
+        self.log = log
+        self.list_devices_fn = list_devices_fn or self._default_list_devices
+        self.reverse_fn = reverse_fn or self._default_reverse
+        self.skew_fn = skew_fn or (lambda serial: check_phone_clock_skew(adb_path, serial))
+        self.connected = False
+        self.active_serial = None
+        self.fail_streak = 0
+        self.last_check = None
+        self._warned_disconnected = False
+
+    def _default_list_devices(self):
+        # Look the helpers up at call time so tests can patch them; older fakes may not take timeout=.
+        try:
+            return list_connected_devices(self.adb_path, timeout=self.ADB_TIMEOUT_SEC)
+        except TypeError:
+            return list_connected_devices(self.adb_path)
+
+    def _default_reverse(self, serial):
+        try:
+            return ensure_adb_reverse(self.adb_path, serial, port=self.port, timeout=self.ADB_TIMEOUT_SEC)
+        except TypeError:
+            return ensure_adb_reverse(self.adb_path, serial, port=self.port)
+
+    def due(self, now):
+        if self.last_check is None:
+            return True
+        interval = self.CONNECTED_CHECK_SEC if self.connected else self.DISCONNECTED_CHECK_SEC
+        return (now - self.last_check) >= interval
+
+    def _register_failure(self, why):
+        self.fail_streak += 1
+        if self.connected and self.fail_streak < self.FAILURES_BEFORE_DISCONNECT:
+            return  # one slow/failed adb call is not a disconnect
+        if self.connected or not self._warned_disconnected:
+            self.log(f"[ADB Bridge WARNING] Phone not reachable over USB ({why}). Retrying...")
+            self._warned_disconnected = True
+        self.connected = False
+        self.active_serial = None
+
+    def check(self, now=None):
+        """Run one connection check if due. Returns True while the reverse tunnel is believed active."""
+        now = time.monotonic() if now is None else float(now)
+        if not self.due(now):
+            return self.connected
+        self.last_check = now
+        try:
+            online = self.list_devices_fn()
+        except Exception as exc:
+            self._register_failure(f"adb error: {exc}")
+            return self.connected
+        chosen = select_target_device(online, requested_serial=self.device)
+        if not chosen:
+            self._register_failure(f"{self.device or 'no Android device'} online")
+            return self.connected
+        self.fail_streak = 0
+        if self.connected and chosen == self.active_serial:
+            return True
+        try:
+            self.reverse_fn(chosen)
+        except Exception as exc:
+            self._register_failure(str(exc))
+            return self.connected
+        self.connected = True
+        self.active_serial = chosen
+        self._warned_disconnected = False
+        self.log(f"[ADB Bridge] Connected '{chosen}' and applied `adb reverse tcp:{self.port} tcp:{self.port}`.")
+        try:
+            self.skew_fn(chosen)
+        except Exception:
+            pass
+        return True
+
+
+def start_adb_reverse_keeper_thread(port=8081, adb_path=None, device=None, log=print):
+    """Background thread keeping `adb reverse` alive (used by assistant.py when no bridge is running).
+    Returns the keeper, or None if adb is not installed."""
+    import threading
+
+    try:
+        resolved = resolve_adb_path(adb_path)
+    except FileNotFoundError:
+        log("[ADB] adb not found - skipping automatic USB GPS tunnel (run tools/adb_gps_bridge.py).")
+        return None
+    adb_start_server(resolved)
+    keeper = AdbReverseKeeper(resolved, port=port, device=device, log=log)
+
+    def _loop():
+        while True:
+            try:
+                keeper.check()
+            except Exception as exc:  # never let the keeper crash Jarvis
+                log(f"[ADB] keeper error: {exc}")
+            time.sleep(1.0)
+
+    threading.Thread(target=_loop, name="adb-reverse-keeper", daemon=True).start()
+    return keeper
+
+
 def run_usb_bridge(
     adb_path=None,
     device=None,
@@ -160,6 +287,7 @@ def run_usb_bridge(
     retry_interval=2.0,
     max_fixes=0,
     timeout_sec=0.0,
+    verbose=False,
 ):
     """
     Maintain `adb reverse tcp:<port> tcp:<port>` across USB disconnects and stream each new fix
@@ -186,11 +314,15 @@ def run_usb_bridge(
     if existing is not None:
         seen_key = (existing.fix.get("received_at"), existing.fix.get("phone_time"))
 
-    reverse_active = False
-    active_serial = None
-    last_usb_check = 0.0
-    warned_disconnected = False
+    adb_start_server(resolved_adb)
+    keeper = AdbReverseKeeper(resolved_adb, port=port, device=device,
+                              log=lambda msg: print(msg, flush=True))
+    keeper.DISCONNECTED_CHECK_SEC = max(0.05, float(retry_interval))
     start_t = time.monotonic()
+    last_summary = time.monotonic()
+    summary_count = 0
+    total_fixes = 0
+    last_fix_line = None
 
     try:
         while True:
@@ -198,55 +330,36 @@ def run_usb_bridge(
             if timeout_sec and (now_m - start_t) >= float(timeout_sec):
                 break
 
-            if (now_m - last_usb_check) >= (retry_interval if not reverse_active else max(2.0, retry_interval)):
-                last_usb_check = now_m
-                try:
-                    online = list_connected_devices(resolved_adb)
-                    chosen = select_target_device(online, requested_serial=device)
-                    if not chosen:
-                        if reverse_active or not warned_disconnected:
-                            target_desc = device or "any Android device"
-                            print(
-                                f"[ADB Bridge WARNING] USB disconnected ({target_desc} not online). "
-                                "Retrying...",
-                                flush=True,
-                            )
-                        reverse_active = False
-                        active_serial = None
-                        warned_disconnected = True
-                    elif (not reverse_active) or (chosen != active_serial):
-                        ensure_adb_reverse(resolved_adb, chosen, port=port)
-                        reverse_active = True
-                        active_serial = chosen
-                        warned_disconnected = False
-                        print(
-                            f"[ADB Bridge] Connected '{chosen}' and applied "
-                            f"`adb reverse tcp:{port} tcp:{port}`.",
-                            flush=True,
-                        )
-                        check_phone_clock_skew(resolved_adb, chosen)
-                except Exception as exc:
-                    if reverse_active or not warned_disconnected:
-                        print(f"[ADB Bridge WARNING] ADB connection issue ({exc}). Retrying...", flush=True)
-                    reverse_active = False
-                    active_serial = None
-                    warned_disconnected = True
+            keeper.check(now_m)
 
             res = get_current_location(filename=filename)
             if res is not None:
                 fix_key = (res.fix.get("received_at"), res.fix.get("phone_time"))
                 if fix_key != seen_key:
                     seen_key = fix_key
-                    idx = len(captured) + 1
-                    print(
-                        f"[USB Fix #{idx:02d}] lat={res.fix['lat']:.7f} lon={res.fix['lon']:.7f} "
-                        f"acc={res.fix['accuracy']:.1f}m age={res.age:.2f}s "
-                        f"speed={res.fix.get('speed')} phone_time={res.fix.get('phone_time')}",
-                        flush=True,
+                    total_fixes += 1
+                    idx = total_fixes
+                    acc_v = res.fix.get("accuracy")
+                    acc_txt = f"{float(acc_v):.1f}m" if acc_v is not None else "?"
+                    last_fix_line = (
+                        f"lat={res.fix['lat']:.7f} lon={res.fix['lon']:.7f} acc={acc_txt} "
+                        f"age={res.age:.2f}s speed={res.fix.get('speed')}"
                     )
+                    tag = "  <-- OLD saved fix (Traccar backlog)" if res.age > 30.0 else ""
+                    summary_count += 1
+                    if idx <= 5 or verbose:
+                        print(f"[USB Fix #{idx:02d}] {last_fix_line}{tag}", flush=True)
                     captured.append({"fix": dict(res.fix), "age": float(res.age)})
                     if max_fixes and len(captured) >= int(max_fixes):
                         break
+                    if not max_fixes and len(captured) > 500:
+                        del captured[:-100]  # long runs: don't keep every fix in memory
+
+            if not verbose and last_fix_line and (now_m - last_summary) >= 10.0:
+                print(f"[USB GPS] {summary_count} new fixes in last {now_m - last_summary:.0f}s | latest: {last_fix_line}",
+                      flush=True)
+                last_summary = now_m
+                summary_count = 0
 
             time.sleep(max(0.1, float(poll_interval)))
     except KeyboardInterrupt:
@@ -270,6 +383,7 @@ def parse_args(argv=None):
     parser.add_argument("--retry-interval", type=float, default=2.0, help="Seconds between USB/adb reverse checks")
     parser.add_argument("--max-fixes", type=int, default=0, help="Stop after N new fixes (0 = run continuously)")
     parser.add_argument("--timeout", type=float, default=0.0, help="Stop after N seconds (0 = unlimited)")
+    parser.add_argument("--verbose", action="store_true", help="Print every received fix (default: summary every 10 s)")
     return parser.parse_args(argv)
 
 
@@ -284,4 +398,5 @@ if __name__ == "__main__":
         retry_interval=args.retry_interval,
         max_fixes=args.max_fixes,
         timeout_sec=args.timeout,
+        verbose=args.verbose,
     )

@@ -37,7 +37,25 @@ Open **Traccar Client** on your Android phone and configure:
    - `--device <serial>` (when multiple Android devices are attached)
    - `--max-fixes 10` (capture 10 fixes and exit)
 3. Turn **Service status ON** inside Traccar Client on the phone.
-4. If the USB cable disconnects briefly, `tools/adb_gps_bridge.py` warns and automatically re-applies `adb reverse tcp:8081 tcp:8081` when the phone reconnects.
+4. If the USB cable disconnects briefly, `tools/adb_gps_bridge.py` warns and automatically re-applies `adb reverse tcp:8081 tcp:8081` when the phone reconnects. One slow `adb` reply is not treated as a disconnect (3 failed checks in a row are needed).
+
+> **Forgot the bridge?** `assistant.py` now starts the GPS receiver **and** keeps the USB tunnel (`adb reverse`) alive by itself when no bridge is running, so GPS still reaches Jarvis. The bridge is still handy as a live GPS monitor.
+
+### 4. "Waiting for GPS" although the phone shows a good fix?
+
+Read the `[GPS Reject]` line in the Jarvis window - it says why, for example:
+
+- `fix is OLD (610s) - phone is uploading saved locations (Traccar backlog)`: Traccar stored locations while nothing was listening on port 8081 and is now uploading them, oldest first. Wait until fixes are less than 2 s old (preflight tells you), or turn **off "Offline buffering"** in Traccar's advanced settings. Start the bridge/Jarvis **before** turning Traccar on.
+- `accuracy 40.0 m is worse than the 30 m limit`: move to open sky (indoors you only get Wi-Fi positions).
+- `fix is ... in the FUTURE` / clock warnings: turn on *Set time automatically* on the phone.
+
+### 5. Campus graph & recorded footpaths
+
+`campus_graph.json` / `college_graph.json` are generated automatically when missing. Rebuild them with
+`python tools/export_campus_graph.py --campus siddaganga_mutt` (footpaths recorded with
+`tools/record_path.py` are kept). Most walkways inside the Mutt are **not** in OpenStreetMap yet
+(58 roads but only 3 footpaths), so recording the paths a blind user really walks is the biggest
+accuracy improvement you can make.
 
 ---
 

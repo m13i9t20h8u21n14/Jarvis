@@ -1,6 +1,6 @@
 """
 Shared pure-Python / NumPy turn-by-turn campus navigation logic.
-Imports cleanly on both laptop (assistant.py) and Android Termux (phone/nav_phone.py)
+Pure-Python core (no camera/AI dependencies), so it can also be reused by a future phone-only mode
 without requiring shapely, pyproj, osmnx, torch, or OpenCV.
 """
 
@@ -937,7 +937,7 @@ class NavLogger:
 class TurnByTurnNavigator:
     """
     Campus voice-guided turn-by-turn navigation state machine.
-    Shared by both laptop assistant (assistant.py) and Android phone mode (phone/nav_phone.py).
+    Used by the laptop assistant (assistant.py) and the desk/virtual-walk test tools.
     """
 
     OFF_ROUTE_DIST_M = 15.0

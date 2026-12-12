@@ -137,6 +137,14 @@ def test_college_graph_destinations_geofence_and_routing(tmp_path):
 
 
 def test_recalc_cooldown_and_3_in_60s_giveup(tmp_path):
+    """Recalculation safety: 10 s cooldown, and give up after 3 recalculations in 60 s.
+
+    Since the 12 Dec fix a recalculated route starts from the user's real position (walk-to-path
+    leg), so a user who STAYS where Jarvis recalculated is on the new route. To exercise the
+    safety limits the simulated user keeps wandering to new spots that are off the current route.
+    """
+    import math
+
     ro = RouteOptimizer(osm_file=str(PROJECT_ROOT / "college.osm"))
     nav = TurnByTurnNavigator(
         ro,
@@ -148,41 +156,61 @@ def test_recalc_cooldown_and_3_in_60s_giveup(tmp_path):
     nav.handle_command("take me to computer science building", loc=_make_fix(lib_lat, lib_lon, 0.0), now=0.0)
     assert nav.active
 
-    # Stay at Stadium center (inside campus geofence, ~78 m off ANY road > 15 m)
+    # Stadium center: inside the campus geofence and > 20 m from any mapped path
     stadium = ro.landmarks["Sri Shivakumara Swamiji Stadium"]
-    off_lat, off_lon = stadium["lat"], stadium["lon"]
-    assert ro.is_inside_start_geofence(off_lat, off_lon)
-    assert ro._snap_to_nearest_edge(off_lat, off_lon)["dist_m"] > 20.0
+    s_lat, s_lon = stadium["lat"], stadium["lon"]
+    assert ro.is_inside_start_geofence(s_lat, s_lon)
+    assert ro._snap_to_nearest_edge(s_lat, s_lon)["dist_m"] > 20.0
+
+    candidates = [(s_lat, s_lon)]
+    for k in range(8):
+        ang = math.radians(45 * k)
+        for r_m in (35.0, 60.0):
+            lat = s_lat + (r_m * math.cos(ang)) / 111320.0
+            lon = s_lon + (r_m * math.sin(ang)) / (111320.0 * math.cos(math.radians(s_lat)))
+            if ro.is_inside_start_geofence(lat, lon):
+                candidates.append((lat, lon))
+
+    def off_route_spot():
+        for lat, lon in candidates:
+            if nav.route_line_proj.project(lat, lon)[0] > nav.OFF_ROUTE_DIST_M + 5.0:
+                return lat, lon
+        raise AssertionError("no off-route test spot found")
+
+    def recalc_kinds(evs):
+        return [et for et, _, _ in evs if et == "recalculating"]
 
     # First 3 off-route fixes -> Recalculating #1 at t=3.0
+    p = off_route_spot()
     for t in (1.0, 2.0):
-        assert nav.update(_make_fix(off_lat, off_lon, t), now=t) == []
-    ev1 = nav.update(_make_fix(off_lat, off_lon, 3.0), now=3.0)
-    assert ev1 == [("recalculating", "Recalculating.", True)]
+        assert nav.update(_make_fix(*p, t), now=t) == []
+    assert nav.update(_make_fix(*p, 3.0), now=3.0) == [("recalculating", "Recalculating.", True)]
 
-    # During 10 s cooldown (t=4..12), ZERO recalculations even if off-route
+    # NEW: standing still where we recalculated is ON the new route -> no more recalculations
     for t in range(4, 13):
-        evs = nav.update(_make_fix(off_lat, off_lon, float(t)), now=float(t))
-        assert not any(et == "recalculating" for et, _, _ in evs), (t, evs)
+        assert not recalc_kinds(nav.update(_make_fix(*p, float(t)), now=float(t))), t
 
-    # Next 3 off-route fixes after cooldown (t=13,14,15) -> Recalculating #2
-    assert nav.update(_make_fix(off_lat, off_lon, 13.0), now=13.0) == []
-    assert nav.update(_make_fix(off_lat, off_lon, 14.0), now=14.0) == []
-    assert nav.update(_make_fix(off_lat, off_lon, 15.0), now=15.0) == [("recalculating", "Recalculating.", True)]
+    # Wander off the new route: cooldown has passed (t >= 13) -> Recalculating #2 after 3 fixes
+    p = off_route_spot()
+    assert not recalc_kinds(nav.update(_make_fix(*p, 13.0), now=13.0))
+    assert not recalc_kinds(nav.update(_make_fix(*p, 14.0), now=14.0))
+    assert recalc_kinds(nav.update(_make_fix(*p, 15.0), now=15.0)) == ["recalculating"]
 
-    # Cooldown until t=25 -> 3 fixes (t=25,26,27) -> Recalculating #3
+    # Wander again IMMEDIATELY: still inside the 10 s cooldown -> ZERO recalculations until t=25
+    p = off_route_spot()
     for t in range(16, 25):
-        nav.update(_make_fix(off_lat, off_lon, float(t)), now=float(t))
-    assert nav.update(_make_fix(off_lat, off_lon, 25.0), now=25.0) == []
-    assert nav.update(_make_fix(off_lat, off_lon, 26.0), now=26.0) == []
-    assert nav.update(_make_fix(off_lat, off_lon, 27.0), now=27.0) == [("recalculating", "Recalculating.", True)]
+        assert not recalc_kinds(nav.update(_make_fix(*p, float(t)), now=float(t))), t
+    assert nav.update(_make_fix(*p, 25.0), now=25.0) == []
+    assert nav.update(_make_fix(*p, 26.0), now=26.0) == []
+    assert recalc_kinds(nav.update(_make_fix(*p, 27.0), now=27.0)) == ["recalculating"]
 
-    # After 3 recalculations within 60 s -> next trigger within 60 s gives up cleanly
+    # 3 recalculations within 60 s -> the next trigger gives up cleanly
+    p = off_route_spot()
     for t in range(28, 37):
-        nav.update(_make_fix(off_lat, off_lon, float(t)), now=float(t))
-    assert nav.update(_make_fix(off_lat, off_lon, 37.0), now=37.0) == []
-    assert nav.update(_make_fix(off_lat, off_lon, 38.0), now=38.0) == []
-    giveup = nav.update(_make_fix(off_lat, off_lon, 39.0), now=39.0)
+        nav.update(_make_fix(*p, float(t)), now=float(t))
+    assert nav.update(_make_fix(*p, 37.0), now=37.0) == []
+    assert nav.update(_make_fix(*p, 38.0), now=38.0) == []
+    giveup = nav.update(_make_fix(*p, 39.0), now=39.0)
     assert giveup == [("instruction", nav.NO_PATH_MSG, False)]
     assert not nav.active
 

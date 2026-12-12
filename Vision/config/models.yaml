@@ -1,3 +1,0 @@
-depth_model:
-  repo_id: "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf"
-  device: "cuda"

@@ -1,0 +1,39 @@
+# Jarvis - visual assistance + campus turn-by-turn navigation
+# Install:  pip install -r requirements.txt
+# (For an NVIDIA GPU, install torch from https://pytorch.org first, then run this file.)
+
+# Vision: object detection + metric depth
+torch
+transformers
+ultralytics
+opencv-python
+numpy
+pillow
+pyyaml
+
+# Speech output
+edge-tts
+pyttsx3
+gtts
+pygame
+av
+
+# Voice input (wake word + commands)
+sounddevice
+vosk
+faster-whisper
+rapidfuzz
+
+# Campus routing
+osmnx
+networkx
+shapely
+pyproj
+
+# Optional
+google-genai        # Describe mode (Gemini); key goes in .env, never in the code
+openwakeword        # alternative wake-word engine
+pvporcupine         # alternative wake-word engine (needs PICOVOICE_ACCESS_KEY in .env)
+
+# Tests
+pytest
