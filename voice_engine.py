@@ -246,20 +246,28 @@ def _format_spoken_phrase(phrase):
 
 def format_voice_failure_reply(heard_text="", suggestion="", failure_count=1):
     """
-    Build helpful failure speech:
-      - With a close suggestion: 'I heard <heard>. Say <suggestion>.'
-      - Otherwise: 'I didn't catch that.'
+    Build the SPOKEN failure reply using only pre-recorded (cached) phrases, so the robotic
+    fallback voice never speaks a misheard word:
+      - 'I didn't catch that.'
       - On every 3rd consecutive failure: append 'Say list places, or take me to, then a place.'
+    What was heard and the closest command are printed to the console instead
+    (see format_voice_failure_console).
     """
-    heard_clean = _format_spoken_phrase(_clean_grammar_phrase(heard_text))
-    sug_clean = _format_spoken_phrase(_clean_grammar_phrase(suggestion))
-    if heard_clean and sug_clean:
-        base = f"I heard {heard_clean}. Say {sug_clean}."
-    else:
-        base = "I didn't catch that."
+    base = "I didn't catch that."
     if int(failure_count or 0) >= 3 and (int(failure_count) % 3) == 0:
         return f"{base} Say list places, or take me to, then a place."
     return base
+
+
+def format_voice_failure_console(heard_text="", suggestion=""):
+    """Console-only hint: what Vosk heard and the closest valid command (never spoken)."""
+    heard_clean = _clean_grammar_phrase(heard_text)
+    sug_clean = _clean_grammar_phrase(suggestion)
+    if heard_clean and sug_clean:
+        return f"[Voice] Heard '{heard_clean}' - closest command: '{sug_clean}'"
+    if heard_clean:
+        return f"[Voice] Heard '{heard_clean}' - no matching command"
+    return "[Voice] Nothing recognisable heard"
 
 
 def match_vosk_grammar_candidate(stripped_text, valid_phrases):
@@ -271,7 +279,7 @@ def match_vosk_grammar_candidate(stripped_text, valid_phrases):
       - 'exact': exact grammar phrase match
       - 'direct': >= 0.80 similarity with a single clearly best match (e.g. clipped 'where am' -> 'where am i')
       - 'confirm': 2+ close phrases >= 0.75 (ambiguous near-match -> 'Did you mean <phrase>? Say yes or no.')
-      - 'suggest': best guess in [0.45, 0.75) (not executed; suggests 'I heard X. Say Y.')
+      - 'suggest': best guess in [0.45, 0.75) (not executed; closest command printed to the console)
       - 'none': nonsense / multi-phrase word salad
     """
     q = _clean_grammar_phrase(stripped_text)

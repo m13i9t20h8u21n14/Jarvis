@@ -22,6 +22,7 @@ from voice_engine import (
     VoiceEngine,
     build_nav_command_grammar,
     filter_voice_transcript,
+    format_voice_failure_console,
     format_voice_failure_reply,
 )
 
@@ -639,14 +640,16 @@ def test_vosk_near_match_bare_places_helpful_replies_and_no_gps(tmp_path):
     # 3. Moderate near-miss ("where is") -> rejected with helpful suggestion; pure nonsense -> rejected with no suggestion
     r4 = ve.transcribe_command_with_confidence(audio)
     assert r4["text"] == "" and r4["suggestion"] == "where am i"
-    assert format_voice_failure_reply(r4["heard_text"], r4["suggestion"], 1) == "I heard where is. Say where am I."
+    # Spoken reply never repeats the misheard words (no robotic fallback voice); console shows them.
+    assert format_voice_failure_reply(r4["heard_text"], r4["suggestion"], 1) == "I didn't catch that."
+    assert "where am i" in format_voice_failure_console(r4["heard_text"], r4["suggestion"])
 
     r5 = ve.transcribe_command_with_confidence(audio)
     assert r5["text"] == "" and not r5.get("suggestion")
     assert format_voice_failure_reply("", "", 2) == "I didn't catch that."
     assert (
         format_voice_failure_reply(r4["heard_text"], r4["suggestion"], 3)
-        == "I heard where is. Say where am I. Say list places, or take me to, then a place."
+        == "I didn't catch that. Say list places, or take me to, then a place."
     )
 
     # 4. Navigator routing checks

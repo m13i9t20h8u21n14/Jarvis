@@ -49,6 +49,8 @@ START_MAX_FIX_ACCURACY_M = 30.0
 MAX_FUTURE_SKEW_SEC = 5.0
 RECENT_GOOD_FIX_WINDOW_SEC = 5.0
 WORSE_ACCURACY_MULTIPLIER = 2.0
+WORSE_ACCURACY_MIN_DELTA_M = 10.0
+GPS_REJECT_LOG_INTERVAL_SEC = 5.0
 GEOFENCE_START_SHRINK_M = 10.0
 GEOFENCE_STOP_EXPAND_M = 15.0
 GEOFENCE_CLIP_BUFFER_M = 5.0
@@ -118,6 +120,8 @@ class RouteOptimizer:
         self._last_checked_fix_key = None
         self._newest_phone_ts = None
         self._recent_valid_fixes = []
+        self.last_reject_reason = None
+        self._last_reject_log = (None, 0.0)
 
         if osm_file and os.path.exists(osm_file):
             self.load_campus_map(osm_file, graph_json_file=graph_json_file)
@@ -577,6 +581,27 @@ class RouteOptimizer:
         self._recent_valid_fixes = kept
         return kept
 
+    def _reject_fix(self, reason, fix=None, age=None):
+        """Record why a fix was rejected and print it (same reason at most every 5 s)."""
+        import time as _time
+
+        self.last_reject_reason = reason
+        now = _time.time()
+        last_reason, last_t = getattr(self, "_last_reject_log", (None, 0.0))
+        if reason != last_reason or (now - last_t) >= GPS_REJECT_LOG_INTERVAL_SEC:
+            details = ""
+            if isinstance(fix, dict):
+                details = (f" | lat={fix.get('lat')} lon={fix.get('lon')} acc={fix.get('accuracy')} "
+                           f"speed={fix.get('speed')}")
+            if age is not None:
+                try:
+                    details += f" age={float(age):.1f}s"
+                except (TypeError, ValueError):
+                    pass
+            print(f"[GPS Reject] {reason}{details}")
+            self._last_reject_log = (reason, now)
+        return False, "Waiting for location."
+
     def validate_gps_fix(self, loc, for_start=False):
         """
         Validate a GPS fix returned by get_current_location() or synthetic fix dict/tuple.
@@ -592,7 +617,7 @@ class RouteOptimizer:
         recent_good = self._prune_recent_valid_fixes(now_epoch, max_acc=acc_limit)
 
         if loc is None:
-            return False, "Waiting for location."
+            return self._reject_fix("no usable GPS fix from the last 10 s")
 
         if isinstance(loc, dict):
             fix = loc
@@ -603,10 +628,10 @@ class RouteOptimizer:
         elif isinstance(loc, (tuple, list)) and len(loc) == 2 and isinstance(loc[0], dict):
             fix, age = loc[0], loc[1]
         else:
-            return False, "Waiting for location."
+            return self._reject_fix("unreadable GPS data")
 
         if not isinstance(fix, dict) or fix.get("lat") is None or fix.get("lon") is None:
-            return False, "Waiting for location."
+            return self._reject_fix("fix has no latitude/longitude")
 
         fix_ts = _parse_phone_timestamp(fix.get("phone_time")) if _parse_phone_timestamp is not None else None
         if fix_ts is None and fix.get("fix_time") is not None:
@@ -616,31 +641,40 @@ class RouteOptimizer:
                 fix_ts = None
 
         if fix_ts is not None and (fix_ts - now_epoch) > MAX_FUTURE_SKEW_SEC:
-            return False, "Waiting for location."
+            return self._reject_fix(
+                f"fix is {fix_ts - now_epoch:.1f}s in the FUTURE (phone clock ahead of laptop?)", fix)
 
         if age is None:
             ref_ts = fix_ts if fix_ts is not None else fix.get("received_at", fix.get("timestamp"))
             age = (now_epoch - float(ref_ts)) if ref_ts is not None else 0.0
 
-        if age is None or float(age) < -MAX_FUTURE_SKEW_SEC or float(age) > MAX_FIX_AGE_SEC:
-            return False, "Waiting for location."
+        if age is None:
+            return self._reject_fix("fix age unknown", fix)
+        if float(age) < -MAX_FUTURE_SKEW_SEC:
+            return self._reject_fix("fix timestamp is in the future (check phone clock)", fix, age)
+        if float(age) > MAX_FIX_AGE_SEC:
+            if float(age) > 30.0:
+                return self._reject_fix(
+                    f"fix is OLD ({float(age):.0f}s) - phone is uploading saved locations (Traccar backlog)", fix, age)
+            return self._reject_fix(f"fix too old ({float(age):.1f}s > {MAX_FIX_AGE_SEC:.0f}s)", fix, age)
 
         acc = fix.get("accuracy")
         if acc is None:
-            return False, "Waiting for location."
+            return self._reject_fix("fix has no accuracy value", fix, age)
         acc_f = float(acc)
         if acc_f > acc_limit:
-            return False, "Waiting for location."
+            return self._reject_fix(f"accuracy {acc_f:.1f} m is worse than the {acc_limit:.0f} m limit", fix, age)
 
         if fix_ts is not None:
             if self.nav_active and self._newest_phone_ts is not None and fix_ts < self._newest_phone_ts:
-                return False, "Waiting for location."
+                return self._reject_fix("fix is older than one already used (out of order)", fix, age)
 
         # If a valid fix in the last 5 s was more than 2x better, keep the good one
         if recent_good:
             best_acc = min(r[2] for r in recent_good)
-            if acc_f > (WORSE_ACCURACY_MULTIPLIER * best_acc):
-                return False, "Waiting for location."
+            if acc_f > (WORSE_ACCURACY_MULTIPLIER * best_acc) and (acc_f - best_acc) >= WORSE_ACCURACY_MIN_DELTA_M:
+                return self._reject_fix(
+                    f"accuracy {acc_f:.1f} m is much worse than a fix {best_acc:.1f} m from the last 5 s", fix, age)
 
         if fix_ts is not None and (self._newest_phone_ts is None or fix_ts > self._newest_phone_ts):
             self._newest_phone_ts = fix_ts
@@ -650,6 +684,7 @@ class RouteOptimizer:
         if not recent_good or recent_good[-1][3] is not loc or abs(recent_good[-1][2] - acc_f) > 1e-6:
             self._recent_valid_fixes.append((now_epoch, eff_ts, acc_f, loc))
 
+        self.last_reject_reason = None
         return True, None
 
     def select_best_recent_fix(self, loc, for_start=False):

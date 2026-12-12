@@ -46,6 +46,10 @@ from voice_engine import (
 )
 
 
+# A fix older than this means Traccar is replaying locations it saved while offline.
+BACKLOG_AGE_S = 30.0
+
+
 @dataclass
 class CheckResult:
     name: str
@@ -231,7 +235,16 @@ def check_gps_live(
         issues.append(f"no fixes found in {gps_file}")
         hints.append("Open Traccar Client -> Status ON, URL http://127.0.0.1:8081, interval 1s, distance/angle 0, high accuracy.")
     else:
-        if latest_age is None or latest_age > float(max_interval_s):
+        if latest_age is not None and latest_age > BACKLOG_AGE_S:
+            issues.append(
+                f"phone is sending OLD saved locations (latest fix is {latest_age:.0f}s old) - "
+                "Traccar is uploading its offline backlog"
+            )
+            hints.append(
+                "Keep the bridge running and wait until the fix age drops below 2 s, or in Traccar "
+                "Advanced settings turn OFF 'Offline buffering'. Always start the bridge before Traccar."
+            )
+        elif latest_age is None or latest_age > float(max_interval_s):
             issues.append(f"latest fix stale (age {latest_age:.1f}s > {max_interval_s:.1f}s)")
             hints.append("Keep Traccar Client active on screen or open Google Maps to wake GPS at 1 Hz.")
         elif len(seen_fixes) < 2:

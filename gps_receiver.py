@@ -15,6 +15,73 @@ MAX_FUTURE_SKEW_SEC = 5.0
 RECENT_GOOD_FIX_WINDOW_SEC = 5.0
 WORSE_ACCURACY_MULTIPLIER = 2.0
 DEFAULT_GOOD_ACC_LIMIT_M = 30.0
+# Only fall back to an older "better" fix when the newest one is BOTH > 2x worse AND
+# at least this many metres worse (so 3 m vs 1.5 m never discards the newest position).
+WORSE_ACCURACY_MIN_DELTA_M = 10.0
+# Fixes older than this are Traccar replaying locations it saved while nothing was listening.
+BACKLOG_AGE_SEC = 30.0
+# Set JARVIS_GPS_VERBOSE=1 to print every received fix (default: one summary every 10 s).
+GPS_LOG_SUMMARY_SEC = 10.0
+_GPS_LOG_STATE = {"window_start": 0.0, "count": 0, "ignored": 0, "last": None,
+                  "first_printed": False, "backlog_last_print": 0.0, "backlog_count": 0}
+_GPS_LOG_LOCK = threading.Lock()
+
+
+def _is_much_worse(new_acc, best_acc):
+    """True if new_acc is > 2x AND >= WORSE_ACCURACY_MIN_DELTA_M worse than best_acc."""
+    return (new_acc > WORSE_ACCURACY_MULTIPLIER * best_acc
+            and (new_acc - best_acc) >= WORSE_ACCURACY_MIN_DELTA_M)
+
+
+def log_received_fix(method, payload, saved, now=None, verbose=None):
+    """Print received fixes without flooding the console.
+
+    - First fix and every fix with JARVIS_GPS_VERBOSE=1: printed in full.
+    - Otherwise: one summary line every GPS_LOG_SUMMARY_SEC.
+    - Old buffered fixes (age > BACKLOG_AGE_SEC): a clear warning at most every 10 s.
+    """
+    now = time.time() if now is None else float(now)
+    if verbose is None:
+        verbose = os.environ.get("JARVIS_GPS_VERBOSE", "").strip() not in ("", "0", "false", "no")
+    ts = _effective_fix_timestamp(payload)
+    age = (now - float(ts)) if ts is not None else None
+    acc = payload.get("accuracy")
+    spd = payload.get("speed")
+    lines = []
+    with _GPS_LOG_LOCK:
+        st = _GPS_LOG_STATE
+        if age is not None and age > BACKLOG_AGE_SEC:
+            st["backlog_count"] += 1
+            if now - st["backlog_last_print"] >= GPS_LOG_SUMMARY_SEC:
+                lines.append(
+                    f"[GPS Receiver] OLD saved fix received (age {age:.0f}s). The phone (Traccar) is uploading "
+                    f"locations it stored while nothing was listening. Navigation ignores fixes older than 10 s; "
+                    f"live GPS resumes when it catches up. ({st['backlog_count']} old fixes so far)"
+                )
+                st["backlog_last_print"] = now
+        if st["window_start"] == 0.0:
+            st["window_start"] = now
+        st["count"] += 1
+        if not saved:
+            st["ignored"] += 1
+        st["last"] = (acc, spd, age)
+        if verbose or not st["first_printed"]:
+            state = "fix" if saved else "IGNORED fix (older or much worse than stored)"
+            age_txt = f"{age:.1f}s" if age is not None else "?"
+            lines.append(f"[GPS Receiver] {method} {state}: lat={payload.get('lat')}, lon={payload.get('lon')}, "
+                         f"acc={acc}m, speed={spd}, age={age_txt}")
+            st["first_printed"] = True
+        elif now - st["window_start"] >= GPS_LOG_SUMMARY_SEC:
+            l_acc, l_spd, l_age = st["last"]
+            age_txt = f"{l_age:.1f}s" if l_age is not None else "?"
+            lines.append(f"[GPS Receiver] {st['count']} fixes in last {now - st['window_start']:.0f}s "
+                         f"({st['ignored']} ignored) | last acc={l_acc}m speed={l_spd} age={age_txt}")
+            st["window_start"] = now
+            st["count"] = 0
+            st["ignored"] = 0
+    for line in lines:
+        print(line)
+    return lines
 
 _RECENT_FIXES_LOCK = threading.Lock()
 _RECENT_FIXES_BY_FILE = {}
@@ -222,7 +289,7 @@ def save_latest_gps(data, filename=GPS_FILENAME, max_accuracy_m=DEFAULT_GOOD_ACC
                     and 0.0 <= recv_age <= RECENT_GOOD_FIX_WINDOW_SEC
                     and -MAX_FUTURE_SKEW_SEC <= ts_age <= 10.0
                 )
-                if is_recent_good and (new_acc_f is None or new_acc_f > (WORSE_ACCURACY_MULTIPLIER * ex_acc_f)):
+                if is_recent_good and (new_acc_f is None or _is_much_worse(new_acc_f, ex_acc_f)):
                     return False
         except Exception:
             pass
@@ -299,8 +366,9 @@ def get_best_recent_location(
     window_sec=RECENT_GOOD_FIX_WINDOW_SEC,
 ):
     """
-    Return the best-accuracy valid fix received within `window_sec` (default 5 s),
-    falling back to `get_current_location()` if no recent history entry qualifies.
+    Return the newest valid fix received within `window_sec` (default 5 s), unless it is much
+    worse (> 2x and >= 10 m) than an older fix in that window, in which case the better fix is
+    returned. Falls back to `get_current_location()` if no recent history entry qualifies.
     """
     cur = get_current_location(filename=filename, max_age=max_age)
     key = os.path.abspath(filename)
@@ -342,9 +410,37 @@ def get_best_recent_location(
             pass
 
     if candidates:
-        candidates.sort(key=lambda x: (x[0], x[1]))
-        return candidates[0][2]
+        # Prefer the NEWEST fix (your current position). Only fall back to an older,
+        # better fix when the newest one is much worse (> 2x AND >= 10 m worse);
+        # otherwise a walking/driving user would be placed where they were seconds ago.
+        newest = min(candidates, key=lambda x: x[1])          # x[1] = -timestamp
+        best = min(candidates, key=lambda x: (x[0], x[1]))    # x[0] = accuracy
+        if best is not newest and _is_much_worse(newest[0], best[0]):
+            return best[2]
+        return newest[2]
+    if cur is None:
+        _explain_missing_fix(filename, max_age)
     return cur
+
+
+_MISSING_FIX_LOG = {"t": 0.0}
+
+
+def _explain_missing_fix(filename, max_age):
+    """Print (at most every 5 s) WHY no usable fix exists, e.g. a Traccar backlog of old fixes."""
+    now = time.time()
+    if now - _MISSING_FIX_LOG["t"] < 5.0:
+        return
+    _MISSING_FIX_LOG["t"] = now
+    raw = get_current_location(filename=filename, max_age=None)
+    if raw is None:
+        print("[GPS Reject] no GPS fix received yet (is the bridge running and Traccar ON?)")
+    elif max_age is not None and raw.age > float(max_age):
+        if raw.age > BACKLOG_AGE_SEC:
+            print(f"[GPS Reject] newest fix is OLD ({raw.age:.0f}s) - the phone is uploading saved locations "
+                  f"(Traccar backlog). Wait for it to catch up, or turn off Offline buffering in Traccar.")
+        else:
+            print(f"[GPS Reject] newest fix is {raw.age:.1f}s old (limit {float(max_age):.0f}s) - GPS updates stopped?")
 
 def _extract_param(params, *keys):
     """Extracts a value from a dict (which may hold scalars or lists from parse_qs)."""
@@ -442,11 +538,10 @@ class GPSHandler(BaseHTTPRequestHandler):
 
         if payload is not None:
             saved = save_latest_gps(payload, filename=self.gps_file)
+            log_received_fix("GET", payload, saved)
             if saved:
-                print(f"[GPS Receiver] GET fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
                 self._send_json_response(200, {"status": "success", "method": "GET", "received": payload})
             else:
-                print(f"[GPS Receiver] Ignored out-of-order GET fix (phone_time={payload.get('phone_time')})")
                 self._send_json_response(200, {"status": "ignored", "reason": "out_of_order", "method": "GET", "received": payload})
         else:
             print(f"[GPS Receiver] Ignored GET (path={self.path})")
@@ -485,11 +580,10 @@ class GPSHandler(BaseHTTPRequestHandler):
 
         if payload is not None:
             saved = save_latest_gps(payload, filename=self.gps_file)
+            log_received_fix("POST", payload, saved)
             if saved:
-                print(f"[GPS Receiver] POST fix: lat={payload['lat']}, lon={payload['lon']}, acc={payload['accuracy']}m")
                 self._send_json_response(200, {"status": "success", "method": "POST", "received": payload})
             else:
-                print(f"[GPS Receiver] Ignored degraded/out-of-order POST fix (acc={payload.get('accuracy')}m, phone_time={payload.get('phone_time')})")
                 self._send_json_response(200, {"status": "ignored", "reason": "out_of_order", "method": "POST", "received": payload})
         else:
             preview = post_data[:200].decode('utf-8', errors='replace')

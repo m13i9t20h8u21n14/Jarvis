@@ -24,6 +24,7 @@ from voice_engine import (
     build_nav_command_grammar,
     ensure_critical_warning_beep_file,
     ensure_listening_beep_file,
+    format_voice_failure_console,
     format_voice_failure_reply,
     play_critical_warning_beep,
     play_listening_beep,
@@ -1296,8 +1297,9 @@ def stop_active_tts_playback():
 
 
 def handle_empty_voice_command(tx_info=None):
-    """Speak a helpful suggestion + 3-failure tip when a voice utterance is not matched."""
+    """Speak a cached failure reply (+ 3-failure tip) and print what was heard to the console."""
     info = tx_info if isinstance(tx_info, dict) else {}
+    print(format_voice_failure_console(info.get("heard_text", ""), info.get("suggestion", "")))
     msg = format_voice_failure_reply(
         heard_text=info.get("heard_text", ""),
         suggestion=info.get("suggestion", ""),
