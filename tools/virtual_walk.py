@@ -846,6 +846,7 @@ def parse_args(argv=None):
     parser.add_argument("--port", type=int, default=8081, help="GPS receiver HTTP port (default: 8081)")
     parser.add_argument("--camera", type=str, default=None, help="Phone IP Webcam base/video URL for --heading phone")
     parser.add_argument("--sensors-url", type=str, default=None, help="Direct IP Webcam /sensors.json URL override for --heading phone")
+    parser.add_argument("--no-recorded-routes", action="store_true", default=False, help="Ignore routes recorded with tools/record_route.py (map only)")
     parser.add_argument("--no-mic", action="store_true", default=False, help="Disable microphone / wake-word voice listener (typed commands only)")
     parser.add_argument("--nav-only", dest="nav_only", action="store_true", default=None, help="Restrict commands to navigation (default: config nav_only)")
     parser.add_argument("--no-nav-only", dest="nav_only", action="store_false", help="Allow full command handling")
@@ -869,6 +870,7 @@ def main(argv=None):
             config,
             destinations_path=campus_files["destinations_file"],
             graph_path=campus_files["graph_file"],
+            routes_dir=campus_files.get("routes_dir"),
         )
     )
 
@@ -900,6 +902,7 @@ def main(argv=None):
         arrival_radius_m=nav_tuning["arrival_radius_m"],
         turn_now_distance_m=nav_tuning["turn_now_distance_m"],
         water_caution_radius_m=nav_tuning["water_caution_radius_m"],
+        recorded_routes_dir=None if args.no_recorded_routes else campus_files.get("routes_dir"),
     )
 
     start_lat, start_lon, start_label = resolve_start_position(

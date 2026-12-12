@@ -980,6 +980,7 @@ class TurnByTurnNavigator:
         turn_now_distance_m=None,
         water_caution_radius_m=None,
         unmatched_log_path=DEFAULT_UNMATCHED_LOG_PATH,
+        recorded_routes_dir=None,
     ):
         self.ro = route_optimizer
         self.step_length = float(step_length) if step_length else DEFAULT_STEP_LENGTH_M
@@ -1001,7 +1002,20 @@ class TurnByTurnNavigator:
         )
         self.now_turn_max_steps = self.turn_now_distance_m / self.step_length
         self.destinations = load_destinations(destinations_path, route_optimizer=self.ro)
-        self._callout_places = collect_route_landmarks(self.destinations, route_optimizer=self.ro)
+        self._base_callout_places = collect_route_landmarks(self.destinations, route_optimizer=self.ro)
+        self._callout_places = list(self._base_callout_places)
+        # Teach-and-repeat routes walked once by a helper (tools/record_route.py)
+        self.recorded_routes = None
+        self.use_recorded_routes = True
+        self.active_recorded_route = None
+        if recorded_routes_dir:
+            try:
+                from recorded_routes import RecordedRouteStore
+
+                self.recorded_routes = RecordedRouteStore(recorded_routes_dir)
+            except Exception as exc:
+                print(f"[Recorded Routes] Could not load routes from '{recorded_routes_dir}': {exc}")
+                self.recorded_routes = None
         self.logger = NavLogger(log_path=log_path)
         self.unmatched_log_path = unmatched_log_path or DEFAULT_UNMATCHED_LOG_PATH
 
@@ -1161,20 +1175,59 @@ class TurnByTurnNavigator:
             "dist_to_turn_m": dist_to_turn_m,
         }
 
+    def _plan_recorded_route(self, lat, lon, dest):
+        """Return route_details following a recorded route near (lat, lon) to dest, or None."""
+        store = self.recorded_routes
+        if store is None or not self.use_recorded_routes or len(store) == 0:
+            return None
+        try:
+            return store.plan(lat, lon, dest, step_length=self.step_length)
+        except Exception as exc:  # never let a bad route file block map navigation
+            print(f"[Recorded Routes] Planning failed, using the map instead: {exc}")
+            return None
+
+    def _route_landmark_places(self, details):
+        """Callout/turn-landmark places for the active route: campus places + recorded landmarks."""
+        places = list(self._base_callout_places)
+        if not details or not details.get("recorded_route") or self.recorded_routes is None:
+            return places
+        seen = {str(p.get("spoken_name") or "").lower() for p in places}
+        for lm in self.recorded_routes.landmarks_for(details):
+            name = " ".join(str(lm.get("name") or "").split())
+            if not name or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            places.append({
+                "spoken_name": name,
+                "landmark_ref": format_landmark_ref(name),
+                "lat": float(lm["lat"]),
+                "lon": float(lm["lon"]),
+            })
+        return places
+
     def _plan_route(self, lat, lon, dest):
-        details = self.ro.calculate_route_details(
-            lat,
-            lon,
-            dest["osm_name"],
-            step_length=self.step_length,
-            target_coords=(dest["lat"], dest["lon"]),
-            spoken_name=dest["spoken_name"],
-            user_heading=self.current_heading,
-            is_water=dest.get("is_water", False),
-        )
+        details = self._plan_recorded_route(lat, lon, dest)
+        if details is not None:
+            print(
+                f"[Nav] Following recorded route {details['recorded_route']} "
+                f"(joined {details['join_distance_m']:.0f} m from the path, {details['road_distance_m']:.0f} m to go)"
+            )
+        else:
+            details = self.ro.calculate_route_details(
+                lat,
+                lon,
+                dest["osm_name"],
+                step_length=self.step_length,
+                target_coords=(dest["lat"], dest["lon"]),
+                spoken_name=dest["spoken_name"],
+                user_heading=self.current_heading,
+                is_water=dest.get("is_water", False),
+            )
         if details is None:
             return False
 
+        self.active_recorded_route = details.get("recorded_route")
+        self._callout_places = self._route_landmark_places(details)
         self.route_details = details
         poly_pts = details.get("polyline_coords") or [
             (details["network_end_lat"], details["network_end_lon"])
@@ -1304,6 +1357,8 @@ class TurnByTurnNavigator:
         self.last_recalc_time = -999.0
         self.recalc_timestamps = []
         self.announced_callouts = set()
+        self.active_recorded_route = None
+        self._callout_places = list(self._base_callout_places)
         self.last_callout_time = -999.0
 
     def _begin_route_or_confirm(self, match, loc, now, heard_text, voice_confidence, is_exact, heading=None):

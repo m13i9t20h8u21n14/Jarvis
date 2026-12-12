@@ -426,5 +426,7 @@ def get_campus_files(campus=None, config_data=None, base_dir=None, path=None):
         "osm_rel": spec["osm_file"],
         "destinations_rel": spec["destinations_file"],
         "graph_rel": spec["graph_file"],
+        # Teach-and-repeat routes recorded with tools/record_route.py
+        "routes_dir": os.path.join(root, "routes", spec["key"]),
     }
 

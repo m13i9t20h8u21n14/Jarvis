@@ -664,6 +664,7 @@ def check_tts_cache(
         config_data=config_data,
         destinations_path=campus_files["destinations_file"],
         graph_path=campus_files["graph_file"],
+        routes_dir=campus_files.get("routes_dir"),
     )
     missing = []
     for phrase in vocab:
@@ -683,7 +684,8 @@ def check_tts_cache(
                 "Regenerate TTS cache with: "
                 f"python -c \"import assistant, config_manager; c=config_manager.load_config(); "
                 f"cf=config_manager.get_campus_files('{campus_id}', config_data=c); "
-                "assistant.pregenerate_tts_cache(assistant.build_alert_vocabulary(c, cf['destinations_file'], cf['graph_file']))\""
+                "assistant.pregenerate_tts_cache(assistant.build_alert_vocabulary(c, destinations_path=cf['destinations_file'], "
+                "graph_path=cf['graph_file'], routes_dir=cf['routes_dir']))\" (needs internet once)"
             ),
             meta={"total": len(vocab), "missing": missing},
         )

@@ -59,6 +59,37 @@ accuracy improvement you can make.
 
 ---
 
+### 6. Recorded routes ("teach and repeat") - most accurate
+The map only has the main roads, so map routes can be long detours. Instead, a sighted
+helper walks each route **once** and Jarvis then guides the user along that exact path.
+
+**Record (helper, with GPS working exactly as for navigation):**
+```
+python tools/record_route.py --to "rice mill" --from "main gate"
+```
+1. Stand at the start under open sky. Recording begins at the first fix under 20 m accuracy.
+2. Walk to the destination at normal pace, on the path the user should take.
+3. Type a landmark + ENTER to mark it where you stand (`notice board`, `big tree`, `steps down`).
+   `undo` removes the last one. Empty ENTER shows status.
+4. At the destination entrance type `done` + ENTER (or Ctrl+C). The tool prints the length,
+   the turns it found and the landmarks. `cancel` quits without saving.
+
+**Use:** just say "Jarvis, take me to rice mill" near the recorded path. The console shows
+`[Nav] Following recorded route Main Gate -> Rice Mill`. Rules:
+- Used when the user is within **25 m** of the recorded path (start or anywhere along it).
+  Farther away, Jarvis uses the map route as before.
+- Works **both ways**: "take me to main gate" from the rice mill follows it in reverse
+  (needs `--from` to be a known place, or start within 30 m of one).
+- Drifting off it gives "Recalculating." and rejoins the recorded path.
+- Landmarks are announced ("Passing the notice board on your left") and used in turn cues
+  ("turn left after the notice board"). Start Jarvis once with internet after recording so the
+  landmark phrases are cached in the normal voice (otherwise the backup voice speaks them).
+- Desk test: `python tools/virtual_walk.py --start "main gate"` uses recorded routes too
+  (add `--no-recorded-routes` for map only).
+- `python tools/record_route.py --list` shows recorded routes. Recording the same pair again
+  replaces it (the old file is kept as `.bak`). Files live in `routes/<campus>/` and are not
+  uploaded to GitHub (they are location history) - copy that folder to back them up.
+
 ## Voice-Command Cheat Sheet (Offline Navigation Mode)
 
 Say **`"Jarvis"`** (wait for the beep), then speak one of the verified phrases below (`"take me to <place>"`, `"go to <place>"`, or `"navigate to <place>"`).

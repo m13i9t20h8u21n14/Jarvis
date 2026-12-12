@@ -707,7 +707,20 @@ def _load_campus_road_names(graph_path="campus_graph.json"):
         return []
 
 
-def build_nav_vocabulary(destinations_path="destinations.json", graph_path="campus_graph.json"):
+def _recorded_landmark_names(routes_dir):
+    """Landmark names typed while recording routes (tools/record_route.py), for the voice cache."""
+    if not routes_dir:
+        return []
+    try:
+        from recorded_routes import load_landmark_names
+
+        return load_landmark_names(routes_dir)
+    except Exception as exc:
+        print(f"[TTS Cache] Failed reading recorded route landmarks from '{routes_dir}': {exc}")
+        return []
+
+
+def build_nav_vocabulary(destinations_path="destinations.json", graph_path="campus_graph.json", routes_dir=None):
     """
     Build the fixed campus navigation phrase & fragment set for tts_cache:
     - 'In N steps, turn left/right' (plus U-turn) for N in 1-30 and 40-500 by tens
@@ -835,6 +848,15 @@ def build_nav_vocabulary(destinations_path="destinations.json", graph_path="camp
 
     for road_name in _load_campus_road_names(graph_path):
         phrases.add(f"onto {road_name}.")
+
+    # Landmarks the helper typed while recording a route ("Passing the notice board on your left.")
+    for lm_name in _recorded_landmark_names(routes_dir):
+        lm_ref = format_landmark_ref(lm_name)
+        if lm_ref:
+            phrases.add(f"after {lm_ref}.")
+            phrases.add(f"Passing {lm_ref} on your left.")
+            phrases.add(f"Passing {lm_ref} on your right.")
+            phrases.add(f"Passing {lm_ref} ahead.")
 
     return sorted(phrases)
 
@@ -972,11 +994,12 @@ def decompose_tts_fragments(sentence, cache_dir=TTS_CACHE_DIR):
     return [norm]
 
 
-def build_alert_vocabulary(config_data, class_names=None, destinations_path=None, graph_path=None):
+def build_alert_vocabulary(config_data, class_names=None, destinations_path=None, graph_path=None, routes_dir=None):
     """Build the fixed hazard, status, and campus navigation vocabulary for Edge-TTS caching."""
     campus_files = get_campus_files(config_data=config_data)
     destinations_path = destinations_path or campus_files["destinations_file"]
     graph_path = graph_path or campus_files["graph_file"]
+    routes_dir = routes_dir or campus_files.get("routes_dir")
     phrases = set()
     commands = ["Stop.", "Move left.", "Move right."]
     locations = ["ahead", "left", "right"]
@@ -1077,7 +1100,7 @@ def build_alert_vocabulary(config_data, class_names=None, destinations_path=None
         "Say 'computer' if you need my assistance.",
     ]
     phrases.update(fixed_phrases)
-    phrases.update(build_nav_vocabulary(destinations_path=destinations_path, graph_path=graph_path))
+    phrases.update(build_nav_vocabulary(destinations_path=destinations_path, graph_path=graph_path, routes_dir=routes_dir))
     return sorted(phrases)
 
 def trim_mp3_silence(mp3_path, threshold_s16=350, pad_ms=20, min_save_ms=60):
@@ -1816,6 +1839,7 @@ def main():
             class_names,
             destinations_path=campus_files["destinations_file"],
             graph_path=campus_files["graph_file"],
+            routes_dir=campus_files.get("routes_dir"),
         )
     )
 
@@ -1857,6 +1881,7 @@ def main():
         arrival_radius_m=nav_tuning["arrival_radius_m"],
         turn_now_distance_m=nav_tuning["turn_now_distance_m"],
         water_caution_radius_m=nav_tuning["water_caution_radius_m"],
+        recorded_routes_dir=campus_files.get("routes_dir"),
     )
     haptics = HapticFeedback()
     global _active_haptics
