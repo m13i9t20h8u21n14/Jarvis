@@ -3,6 +3,11 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+# Secrets & Environment files
+.env
+*.env
+!.env.example
+
 # Temp & Runtime files
 *.mp3
 temp_voice_*.mp3

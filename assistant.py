@@ -44,6 +44,7 @@ from gps_receiver import (
     start_gps_server,
 )
 from audio_beacon import AudioBeacon
+from api_keys import get_gemini_api_key
 from risk_scoring import RiskScoringEngine
 from hazard_database import HazardDatabase
 from route_optimizer import RouteOptimizer, compute_calibrated_step_length
@@ -1043,6 +1044,7 @@ def build_alert_vocabulary(config_data, class_names=None, destinations_path=None
         "Mode switch error.",
         "Location not available.",
         "Microphone not available.",
+        "Gemini key not set.",
         "I didn't catch that.",
         "Walk twenty steps and say done.",
         "Calibration failed, try again on a straight road.",
@@ -1698,13 +1700,19 @@ def ask_gemini(question, image_path):
         "Give a conversational, descriptive answer in one or two short sentences."
     )
     
+    api_key = get_gemini_api_key()
+    if not api_key:
+        print("[Gemini] GEMINI_API_KEY is not set. Set GEMINI_API_KEY env var or add it to your local .env file.")
+        speak("Gemini key not set.", allow_network=False)
+        return
+
     try:
         from google import genai
         from google.genai import types
         import PIL.Image
         
         # Initialize the new SDK client
-        client = genai.Client(api_key="REMOVED_KEY")
+        client = genai.Client(api_key=api_key)
         
         # Open the image and ensure it gets closed when done to prevent file locking
         with PIL.Image.open(image_path) as img:
