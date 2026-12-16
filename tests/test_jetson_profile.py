@@ -203,3 +203,13 @@ def test_export_tool_engine_names():
 
     assert engine_path_for("yolov8n.pt") == "yolov8n.engine"
     assert engine_path_for(MODELS[1]).endswith(os.path.join("weights", "best.engine"))
+
+
+def test_no_speaker_prints_instead_of_crashing(tmp_path, monkeypatch, capsys):
+    assistant = _assistant()
+    monkeypatch.setattr(assistant.pygame.mixer, "get_init", lambda: None)
+    loaded = []
+    monkeypatch.setattr(assistant.pygame.mixer.music, "load", lambda p: loaded.append(p))
+    assistant._play_pygame_audio_locked(str(tmp_path / "x.mp3"), "Person ahead.", None)
+    assert "[Silent] Person ahead." in capsys.readouterr().out
+    assert loaded == []

@@ -588,7 +588,15 @@ logging.getLogger("ultralytics").setLevel(logging.ERROR)
 
 # Initialize pygame mixer for audio
 os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = "hide"
-pygame.mixer.init()
+AUDIO_OUTPUT_ERROR = None
+try:
+    pygame.mixer.init()
+except Exception as _audio_exc:  # no speaker/headset (e.g. Jetson without a USB headset)
+    AUDIO_OUTPUT_ERROR = _audio_exc
+    print(
+        f"[Audio] No speaker or headset found ({_audio_exc}). Jarvis keeps running and prints "
+        "what it would say as [Silent]. Plug in a USB headset and restart Jarvis for sound."
+    )
 
 # Queue & disk cache for TTS (priority: 0=hazard, 1=system/QA, 2=navigation)
 PRIORITY_HAZARD = 0
@@ -1536,6 +1544,9 @@ def connect_camera_with_retry(
 
 def _play_pygame_audio_locked(audio_path, text_to_speak, enqueued_at, label="CACHE"):
     """Play an audio file via pygame under the single shared tts_playback_lock."""
+    if not pygame.mixer.get_init():
+        print(f"[Silent] {text_to_speak}")
+        return
     with tts_playback_lock:
         if quit_flag:
             return
