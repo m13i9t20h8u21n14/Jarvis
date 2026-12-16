@@ -36,6 +36,15 @@ def test_detect_jetson_from_device_tree_and_env(tmp_path, monkeypatch):
     assert not detect_jetson(model_paths=(str(other),), release_path=str(tmp_path / "missing"))
     monkeypatch.setenv("JARVIS_DEVICE", "jetson")
     assert detect_jetson(model_paths=(str(other),), release_path=None)
+    monkeypatch.delenv("JARVIS_DEVICE")
+    # Inside Docker /sys/firmware is hidden: detect from the GPU libraries/devices the nvidia runtime adds
+    tegra = tmp_path / "tegra"
+    tegra.mkdir()
+    hidden = (str(tmp_path / "masked"),)
+    assert detect_jetson(model_paths=hidden, release_path=None, marker_paths=(str(tegra),), machine="aarch64")
+    assert not detect_jetson(model_paths=hidden, release_path=None, marker_paths=(str(tegra),), machine="x86_64")
+    assert not detect_jetson(model_paths=hidden, release_path=None, marker_paths=(str(tmp_path / "none"),), machine="aarch64")
+    monkeypatch.setenv("JARVIS_DEVICE", "jetson")
     monkeypatch.setenv("JARVIS_DEVICE", "laptop")
     assert not detect_jetson(model_paths=(str(model),), release_path=None)
 

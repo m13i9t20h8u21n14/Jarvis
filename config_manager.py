@@ -460,8 +460,18 @@ DEFAULT_JETSON_SETTINGS = {
 }
 
 
+# Present on Jetson boards and inside Jetson containers started with --runtime=nvidia
+# (Docker hides /sys/firmware, so the device-tree model file is not visible there).
+JETSON_MARKER_PATHS = (
+    "/etc/nv_tegra_release",
+    "/usr/lib/aarch64-linux-gnu/tegra",
+    "/dev/nvhost-ctrl",
+    "/dev/nvhost-ctrl-gpu",
+)
+
+
 def detect_jetson(model_paths=("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"),
-                  release_path="/etc/nv_tegra_release"):
+                  release_path="/etc/nv_tegra_release", marker_paths=JETSON_MARKER_PATHS, machine=None):
     """True when running on an NVIDIA Jetson (also inside its Docker container)."""
     env = str(os.environ.get("JARVIS_DEVICE") or "").strip().lower()
     if env in ("jetson", "laptop", "pc"):
@@ -473,7 +483,15 @@ def detect_jetson(model_paths=("/proc/device-tree/model", "/sys/firmware/devicet
                     return True
         except OSError:
             continue
-    return bool(release_path) and os.path.exists(release_path)
+    if release_path and os.path.exists(release_path):
+        return True
+    if machine is None:
+        import platform
+
+        machine = platform.machine()
+    if str(machine).lower() in ("aarch64", "arm64"):
+        return any(os.path.exists(p) for p in (marker_paths or ()))
+    return False
 
 
 def resolve_device_settings(config_data=None, force_jetson=None, path=None):
