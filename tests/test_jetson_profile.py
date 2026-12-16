@@ -234,3 +234,15 @@ def test_offline_voice_cache_skips_generation(tmp_path, monkeypatch, capsys):
 def test_tts_network_check_handles_unreachable_host():
     assistant = _assistant()
     assert assistant.tts_network_available(host="nonexistent.invalid", timeout=0.5) is False
+
+
+def test_missing_adb_does_not_crash_startup(monkeypatch):
+    assistant = _assistant()
+
+    def no_adb():
+        raise FileNotFoundError("Could not locate adb.exe")
+
+    monkeypatch.setattr(assistant, "find_adb_path", no_adb)
+    assert assistant.adb_path_or_default() == "adb"
+    monkeypatch.setattr(assistant, "find_adb_path", lambda: "/usr/bin/adb")
+    assert assistant.adb_path_or_default() == "/usr/bin/adb"

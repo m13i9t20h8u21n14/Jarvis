@@ -1198,6 +1198,14 @@ def trim_all_cached_tts(cache_dir=TTS_CACHE_DIR):
     return trimmed_count
 
 
+def adb_path_or_default():
+    """adb location for the phone compass fallback; plain 'adb' when it is not installed (e.g. Jetson container)."""
+    try:
+        return find_adb_path()
+    except Exception:
+        return "adb"
+
+
 def tts_network_available(host="speech.platform.bing.com", port=443, timeout=3.0):
     """Quick check that the Edge-TTS server is reachable (avoids hundreds of slow failures offline)."""
     import socket
@@ -2014,7 +2022,7 @@ def main():
     floor_tracker = FloorTracker()
     
     camera_url = resolve_camera_url(args, APP_CONFIG)
-    heading_provider = HeadingProvider(camera_url=camera_url, adb_path=find_adb_path())
+    heading_provider = HeadingProvider(camera_url=camera_url, adb_path=adb_path_or_default())
     heading_provider.probe_startup_source()
     heading_provider.start()
 
