@@ -67,7 +67,12 @@ import json
 
 # Link the 3D Vision modules
 sys.path.append(os.path.join(os.path.dirname(__file__), 'Vision'))
-from perception.depth import DepthEstimator
+try:
+    from perception.depth import DepthEstimator
+    DEPTH_IMPORT_ERROR = None
+except Exception as _depth_exc:  # transformers missing/too old (e.g. Jetson Nano container)
+    DepthEstimator = None
+    DEPTH_IMPORT_ERROR = _depth_exc
 from perception.distance_engine import DistanceEngine
 from perception.free_space_engine import FreeSpaceEngine
 from perception.stair_detector import StairDetector
@@ -95,6 +100,8 @@ def parse_args(argv=None):
     parser.add_argument("--no-nav-only", dest="nav_only", action="store_false", help="Enable full Gemini + follow-up mode (overrides nav_only in config.json)")
     parser.add_argument("--no-camera", dest="no_camera", action="store_true", default=False, help="Skip camera, YOLO, and depth models (GPS + voice + TTS navigation only)")
     parser.add_argument("--campus", type=str, default=None, help="Active campus: 'siddaganga_mutt' (default) or 'college'")
+    parser.add_argument("--jetson", dest="jetson", action="store_true", default=None, help="Use the Jetson profile (TensorRT, lighter depth, Vosk instead of Whisper). Auto-detected on a Jetson")
+    parser.add_argument("--no-jetson", dest="jetson", action="store_false", help="Force the laptop profile even on a Jetson")
     parser.add_argument("--debug-wake", dest="debug_wake", action="store_true", default=False, help="Print live wake diagnostics and speech-end-to-wake delay")
     args, _unknown = parser.parse_known_args(argv)
     return args
@@ -569,6 +576,7 @@ from config_manager import (
     get_vosk_grammar,
     get_vosk_debounce_s,
     get_whisper_chunk_s,
+    resolve_device_settings,
 )
 
 APP_CONFIG = load_config()
@@ -1718,6 +1726,64 @@ def listen_loop(voice_engine=None):
         time.sleep(1)
     voice_engine.stop()
 
+def load_yolo_model(weights_path, prefer_tensorrt=False):
+    """
+    Load a YOLO model. With prefer_tensorrt, use '<name>.engine' next to the .pt when it exists
+    (create it on the Jetson with: python tools/export_tensorrt.py).
+    """
+    engine_path = os.path.splitext(weights_path)[0] + ".engine"
+    if prefer_tensorrt and os.path.exists(engine_path):
+        print(f"[YOLO] Using TensorRT engine {engine_path}")
+        return YOLO(engine_path, task="detect")
+    if prefer_tensorrt:
+        print(f"[YOLO] No TensorRT engine for {weights_path} - using the slower .pt (run tools/export_tensorrt.py)")
+    return YOLO(weights_path)
+
+
+def gemini_rest_generate(api_key, question, image_path, system_prompt, model="gemini-2.5-flash", timeout=30.0, urlopen=None):
+    """
+    Ask Gemini about an image with a plain HTTPS request (no google-genai package needed,
+    e.g. Python 3.8 on the Jetson). Returns the answer text ('' if none).
+    """
+    import base64
+    import urllib.request
+
+    ext = os.path.splitext(image_path)[1].lower()
+    mime = "image/png" if ext == ".png" else "image/jpeg"
+    with open(image_path, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("ascii")
+    body = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{
+            "role": "user",
+            "parts": [{"text": question}, {"inline_data": {"mime_type": mime, "data": img_b64}}],
+        }],
+    }
+    req = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    opener = urlopen or urllib.request.urlopen
+    with opener(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    texts = []
+    for cand in data.get("candidates") or []:
+        for part in (cand.get("content") or {}).get("parts") or []:
+            if part.get("text"):
+                texts.append(part["text"])
+    return " ".join(texts).strip()
+
+
+def _speak_gemini_answer(text):
+    """Queue a full Gemini answer sentence by sentence."""
+    print(text)
+    for sentence in re.split(r"(?<=[.!?])\s+", text.strip()):
+        if sentence.strip():
+            _enqueue_tts(sentence.strip(), allow_network=True, priority=PRIORITY_SYSTEM)
+
+
 def ask_gemini(question, image_path):
     system_prompt = (
         "You are Jarvis, a helpful AI assistant. You can see images from the user's camera. "
@@ -1734,6 +1800,20 @@ def ask_gemini(question, image_path):
     try:
         from google import genai
         from google.genai import types
+    except ImportError:
+        # Python 3.8 (Jetson container) cannot install google-genai: use the REST API directly.
+        try:
+            answer = gemini_rest_generate(api_key, question, image_path, system_prompt)
+            if answer:
+                _speak_gemini_answer(answer)
+            else:
+                speak("I could not get an answer.", allow_network=True)
+        except Exception as e:
+            print(f"\nError communicating with Gemini: {e}")
+            speak("I apologize, sir. I seem to be having trouble connecting to Google's servers.")
+        return
+
+    try:
         import PIL.Image
         
         # Initialize the new SDK client
@@ -1790,7 +1870,16 @@ def main():
     show_window = False if no_camera else resolve_show_window(args, APP_CONFIG)
     active_nav_only = resolve_nav_only(args, APP_CONFIG)
     use_cuda_half = torch.cuda.is_available()
+    device = resolve_device_settings(APP_CONFIG, force_jetson=getattr(args, "jetson", None))
+    yolo_imgsz = int(device["yolo_imgsz"])
+    depth_every = max(1, int(device["depth_every_n_frames"]))
     print(f"[Campus] Active campus: {campus_files['display_name']} ({campus_files['key']})")
+    print(
+        f"[Device] Profile: {device['name']} | YOLO {yolo_imgsz}px"
+        f"{' TensorRT' if device['prefer_tensorrt'] else ''} | depth "
+        f"{'every ' + str(depth_every) + ' frames' if device['depth_enabled'] else 'off'} | "
+        f"speech: {'Whisper + Vosk' if device['whisper_enabled'] else 'Vosk only'} | CUDA: {use_cuda_half}"
+    )
 
     active_mode = get_active_mode(APP_CONFIG)
     active_profile = get_active_profile(APP_CONFIG, active_mode)
@@ -1809,6 +1898,10 @@ def main():
         print("Loading 3D Depth Engine...")
         try:
             dist_engine = DistanceEngine(APP_CONFIG, mode=active_mode)
+            if not device["depth_enabled"]:
+                raise RuntimeError("depth turned off in the device profile")
+            if DepthEstimator is None:
+                raise RuntimeError(f"depth library not installed ({DEPTH_IMPORT_ERROR})")
             free_space_engine = FreeSpaceEngine(dist_engine, APP_CONFIG, mode=active_mode)
             depth_estimator = DepthEstimator(APP_CONFIG, active_mode=active_mode)
             stair_detector = StairDetector(APP_CONFIG, mode=active_mode)
@@ -1820,10 +1913,10 @@ def main():
             stair_detector = None
 
         print("Loading Standard YOLO model...")
-        yolo_model = YOLO('yolov8n.pt')
+        yolo_model = load_yolo_model('yolov8n.pt', prefer_tensorrt=device["prefer_tensorrt"])
         print("Loading Custom Navigation model...")
         try:
-            nav_model = YOLO('runs/detect/train-6/weights/best.pt')
+            nav_model = load_yolo_model('runs/detect/train-6/weights/best.pt', prefer_tensorrt=device["prefer_tensorrt"])
             class_names = build_nav_class_names(nav_model.names)
         except Exception as e:
             print(f"Warning: Could not load custom navigation model. {e}")
@@ -1929,9 +2022,10 @@ def main():
         microphone=resolve_microphone(args, APP_CONFIG),
         vad_min_rms=get_vad_min_rms(APP_CONFIG),
         debug_wake=getattr(args, "debug_wake", False),
-        command_grammar=nav_command_grammar if active_nav_only else None,
+        command_grammar=nav_command_grammar if (active_nav_only or not device["whisper_enabled"]) else None,
         whisper_initial_prompt=nav_whisper_prompt,
         nav_only=active_nav_only,
+        use_whisper=device["whisper_enabled"],
         on_mic_error=lambda _err: speak("Microphone not available.", allow_network=False),
         on_empty_command=handle_empty_voice_command,
         is_tts_busy_fn=lambda: (is_speaking or not tts_queue.empty()),
@@ -2300,14 +2394,14 @@ def main():
 
         # --- Navigation Mode ---
         min_yolo_conf = cam_health_res.get("min_yolo_conf")
-        run_depth_frame = (frame_count % 2 == 0)
+        run_depth_frame = (frame_count % depth_every == 0)
 
         t_stage = time.perf_counter()
-        results_standard = yolo_model.track(frame, persist=True, imgsz=416, half=use_cuda_half, verbose=False)
+        results_standard = yolo_model.track(frame, persist=True, imgsz=yolo_imgsz, half=use_cuda_half, verbose=False)
         t_yolo_std = time.perf_counter() - t_stage
 
         t_stage = time.perf_counter()
-        results_nav = nav_model(frame, imgsz=416, half=use_cuda_half, verbose=False) if nav_model else None
+        results_nav = nav_model(frame, imgsz=yolo_imgsz, half=use_cuda_half, verbose=False) if nav_model else None
         t_yolo_nav = time.perf_counter() - t_stage
         
         height, width, _ = frame.shape

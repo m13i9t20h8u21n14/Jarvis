@@ -430,3 +430,69 @@ def get_campus_files(campus=None, config_data=None, base_dir=None, path=None):
         "routes_dir": os.path.join(root, "routes", spec["key"]),
     }
 
+
+
+# ---------------------------------------------------------------------------
+# Device profile (laptop vs NVIDIA Jetson)
+# ---------------------------------------------------------------------------
+
+# Laptop defaults keep today's behaviour exactly.
+DEFAULT_DEVICE_SETTINGS = {
+    "name": "laptop",
+    "yolo_imgsz": 416,
+    "prefer_tensorrt": False,
+    "depth_enabled": True,
+    "depth_every_n_frames": 2,
+    "whisper_enabled": True,
+}
+
+# Jetson Nano (4 GB, shared CPU/GPU memory): TensorRT engines, lighter depth, Vosk instead of Whisper.
+# Override any value with a "jetson" section in config.json.
+DEFAULT_JETSON_SETTINGS = {
+    "name": "jetson",
+    "yolo_imgsz": 416,
+    "prefer_tensorrt": True,
+    "depth_enabled": True,
+    "depth_every_n_frames": 4,
+    "whisper_enabled": False,
+}
+
+
+def detect_jetson(model_paths=("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"),
+                  release_path="/etc/nv_tegra_release"):
+    """True when running on an NVIDIA Jetson (also inside its Docker container)."""
+    env = str(os.environ.get("JARVIS_DEVICE") or "").strip().lower()
+    if env in ("jetson", "laptop", "pc"):
+        return env == "jetson"
+    for path in model_paths:
+        try:
+            with open(path, "rb") as f:
+                if b"jetson" in f.read().lower():
+                    return True
+        except OSError:
+            continue
+    return bool(release_path) and os.path.exists(release_path)
+
+
+def resolve_device_settings(config_data=None, force_jetson=None, path=None):
+    """
+    Return the device profile dict. force_jetson=True/False comes from --jetson/--no-jetson;
+    None means auto-detect.
+    """
+    if config_data is None:
+        config_data = load_config(path)
+    is_jetson = detect_jetson() if force_jetson is None else bool(force_jetson)
+    settings = dict(DEFAULT_JETSON_SETTINGS if is_jetson else DEFAULT_DEVICE_SETTINGS)
+    if is_jetson:
+        overrides = config_data.get("jetson") or {}
+        if isinstance(overrides, dict):
+            for key in ("yolo_imgsz", "depth_every_n_frames"):
+                if key in overrides:
+                    try:
+                        settings[key] = max(1, int(overrides[key]))
+                    except (TypeError, ValueError):
+                        pass
+            for key in ("prefer_tensorrt", "depth_enabled", "whisper_enabled"):
+                if key in overrides:
+                    settings[key] = bool(overrides[key])
+    return settings

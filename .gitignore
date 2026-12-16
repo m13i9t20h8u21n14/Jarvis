@@ -44,6 +44,8 @@ stairs_sample_100/
 vosk-model-*
 models/vosk/
 *.onnx
+# TensorRT engines are built per device (tools/export_tensorrt.py)
+*.engine
 *.json
 !config.json
 !destinations.json

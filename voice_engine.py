@@ -825,7 +825,11 @@ class VoiceEngine:
         clear_tts_fn=None,
         beep_fn=play_listening_beep,
         on_listening_state_change=None,
+        use_whisper=True,
     ):
+        # use_whisper=False (Jetson / low-power): skip faster-whisper and use Vosk for everything:
+        # the fixed command grammar first, then Vosk free speech for questions.
+        self.use_whisper = bool(use_whisper)
         raw_engine = str(wake_engine or "vosk").strip().lower()
         if raw_engine in ("oww", "openwakeword"):
             self.wake_engine = "oww"
@@ -891,6 +895,7 @@ class VoiceEngine:
         self.vosk_rec = None
         self.vosk_cmd_rec = None
         self.vosk_yesno_rec = None
+        self.vosk_free_rec = None  # grammar-free Vosk recognizer (used when Whisper is off/unavailable)
         self.active_vosk_command_grammar = None
         self.confirmation_active = False
         self._capturing_audio = False
@@ -1143,6 +1148,12 @@ class VoiceEngine:
         elif self.wake_engine == "whisper":
             print(f"[Voice] Whisper wake spotting mode (chunk={self.whisper_chunk_s:.1f}s, keyword='jarvis').")
 
+        if not self.use_whisper and self.wake_engine != "whisper":
+            print("[Voice] Whisper disabled (low-power mode) - Vosk handles commands and questions.")
+            if not self._init_vosk_free_recognizer():
+                print("[Voice] Vosk free speech not available - only fixed commands will be understood.")
+            return True
+
         print("\nLoading Whisper Neural Voice Model (base.en)...")
         try:
             from faster_whisper import WhisperModel
@@ -1155,7 +1166,53 @@ class VoiceEngine:
             return True
         except Exception as exc:
             print(f"Failed to load Whisper model: {exc}")
+            if self.wake_engine != "whisper" and self._init_vosk_free_recognizer():
+                print("[Voice] Using Vosk free speech recognition instead of Whisper.")
+                return True
             return False
+
+    def _init_vosk_free_recognizer(self):
+        """Create a grammar-free Vosk recognizer (free speech) from the loaded Vosk model."""
+        if not VOSK_AVAILABLE or vosk is None:
+            return False
+        if self.vosk_model is None:
+            try:
+                self.vosk_model = vosk.Model(ensure_vosk_model(self.vosk_model_dir))
+            except Exception as exc:
+                print(f"[Voice] Could not load Vosk model for free speech: {exc}")
+                return False
+        try:
+            self.vosk_free_rec = vosk.KaldiRecognizer(self.vosk_model, float(self.samplerate))
+            try:
+                self.vosk_free_rec.SetWords(True)
+            except Exception:
+                pass
+        except Exception as exc:
+            print(f"[Voice] Could not create Vosk free speech recognizer: {exc}")
+            self.vosk_free_rec = None
+            return False
+        return True
+
+    def _transcribe_with_vosk_free(self, audio_data, allow_yn=False):
+        """Free-speech transcription with Vosk (no grammar). Returns last_transcript_info."""
+        rec = self.vosk_free_rec
+        try:
+            rec.Reset()
+            rec.AcceptWaveform(self._to_pcm16(audio_data).tobytes())
+            res = json.loads(rec.FinalResult() or "{}")
+        except Exception as exc:
+            print(f"[Voice] Vosk free speech failed: {exc}")
+            return self.last_transcript_info
+        raw_text, conf, word_items = self._extract_vosk_result(res)
+        text = filter_voice_transcript(raw_text, allow_yesno=allow_yn)
+        self.last_transcript_info = {
+            "text": text,
+            "confidence": conf,
+            "source": "vosk_free",
+            "heard_text": raw_text,
+            "words": word_items,
+        }
+        return self.last_transcript_info
 
     def open_followup_window(self, duration_s=None):
         """Open wake-free follow-up listening window once Jarvis finishes speaking (disabled in nav_only)."""
@@ -1356,6 +1413,8 @@ class VoiceEngine:
             return self.last_transcript_info
 
         if self.model is None:
+            if self.vosk_free_rec is not None:
+                return self._transcribe_with_vosk_free(audio_data, allow_yn=allow_yn)
             return self.last_transcript_info
 
         kwargs = {"language": "en"}

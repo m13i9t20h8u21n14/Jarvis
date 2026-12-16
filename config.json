@@ -31,6 +31,13 @@
   "wake_fallback_to_bundled": true,
   "wake_threshold": 0.6,
   "vad_min_rms": 0.005,
+  "jetson": {
+    "yolo_imgsz": 416,
+    "prefer_tensorrt": true,
+    "depth_enabled": true,
+    "depth_every_n_frames": 4,
+    "whisper_enabled": false
+  },
   "modes": {
     "indoor": {
       "depth_checkpoint": "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
