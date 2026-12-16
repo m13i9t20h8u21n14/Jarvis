@@ -1198,6 +1198,17 @@ def trim_all_cached_tts(cache_dir=TTS_CACHE_DIR):
     return trimmed_count
 
 
+def tts_network_available(host="speech.platform.bing.com", port=443, timeout=3.0):
+    """Quick check that the Edge-TTS server is reachable (avoids hundreds of slow failures offline)."""
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def pregenerate_tts_cache(
     phrases,
     cache_dir=TTS_CACHE_DIR,
@@ -1217,6 +1228,14 @@ def pregenerate_tts_cache(
     cached_count = len(phrases) - len(missing)
     if not missing:
         print(f"[TTS Cache] All {cached_count} alert phrases already cached in '{cache_dir}'.")
+        return cached_count, 0
+
+    if not tts_network_available():
+        print(
+            f"[TTS Cache] {cached_count}/{len(phrases)} cached; {len(missing)} missing, but there is no internet "
+            "to create them. Jarvis starts anyway (missing phrases use the backup voice). "
+            "Connect to the internet and restart once to create them."
+        )
         return cached_count, 0
 
     print(f"[TTS Cache] {cached_count}/{len(phrases)} cached; generating {len(missing)} phrases (rate={rate})...")

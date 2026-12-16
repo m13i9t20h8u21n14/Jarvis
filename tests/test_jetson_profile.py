@@ -213,3 +213,24 @@ def test_no_speaker_prints_instead_of_crashing(tmp_path, monkeypatch, capsys):
     assistant._play_pygame_audio_locked(str(tmp_path / "x.mp3"), "Person ahead.", None)
     assert "[Silent] Person ahead." in capsys.readouterr().out
     assert loaded == []
+
+
+def test_offline_voice_cache_skips_generation(tmp_path, monkeypatch, capsys):
+    assistant = _assistant()
+    (tmp_path / "x").mkdir()
+    cache = str(tmp_path / "x")
+    monkeypatch.setattr(assistant, "tts_network_available", lambda *a, **k: False)
+
+    def boom(*a, **k):
+        raise AssertionError("must not try Edge-TTS while offline")
+
+    monkeypatch.setattr(assistant.edge_tts, "Communicate", boom)
+    cached, generated = assistant.pregenerate_tts_cache(["Turn left now.", "Person ahead."], cache_dir=cache)
+    out = capsys.readouterr().out
+    assert (cached, generated) == (0, 0)
+    assert "no internet" in out and out.count("Failed") == 0
+
+
+def test_tts_network_check_handles_unreachable_host():
+    assistant = _assistant()
+    assert assistant.tts_network_available(host="nonexistent.invalid", timeout=0.5) is False
