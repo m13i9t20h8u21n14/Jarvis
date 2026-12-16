@@ -83,7 +83,7 @@ automatically. Re-run it if you change `yolo_imgsz`.
 cd /jarvis
 python3 assistant.py --no-show
 ```
-`--no-show` because the container has no window access. Add `--nav-only` for navigation mode.
+`--no-show` because the container has no window access. On the Jetson Jarvis starts in **vision mode** (obstacle alerts + Gemini; navigation still works when you say "take me to ..."). Add `--nav-only` for navigation-only mode.
 
 ## Power
 

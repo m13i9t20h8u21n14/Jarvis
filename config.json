@@ -36,7 +36,8 @@
     "prefer_tensorrt": true,
     "depth_enabled": true,
     "depth_every_n_frames": 4,
-    "whisper_enabled": false
+    "whisper_enabled": false,
+    "nav_only": false
   },
   "modes": {
     "indoor": {

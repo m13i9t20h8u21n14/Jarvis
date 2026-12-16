@@ -246,3 +246,17 @@ def test_missing_adb_does_not_crash_startup(monkeypatch):
     assert assistant.adb_path_or_default() == "adb"
     monkeypatch.setattr(assistant, "find_adb_path", lambda: "/usr/bin/adb")
     assert assistant.adb_path_or_default() == "/usr/bin/adb"
+
+
+def test_jetson_starts_in_vision_mode_laptop_unchanged():
+    import argparse
+
+    assistant = _assistant()
+    no_flag = argparse.Namespace(nav_only=None)
+    jetson = resolve_device_settings({"nav_only": True}, force_jetson=True)
+    laptop = resolve_device_settings({"nav_only": True}, force_jetson=False)
+    assert assistant.resolve_nav_only(no_flag, {"nav_only": True}, device=jetson) is False
+    assert assistant.resolve_nav_only(no_flag, {"nav_only": True}, device=laptop) is True
+    assert assistant.resolve_nav_only(argparse.Namespace(nav_only=True), {}, device=jetson) is True
+    override = resolve_device_settings({"jetson": {"nav_only": True}}, force_jetson=True)
+    assert override["nav_only"] is True

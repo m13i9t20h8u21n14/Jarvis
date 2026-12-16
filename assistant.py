@@ -113,11 +113,16 @@ def resolve_active_campus(args, config_data):
     return get_campus_files(campus=cli_campus, config_data=config_data)
 
 
-def resolve_nav_only(args, config_data):
-    """Return CLI --nav-only/--no-nav-only override if supplied, otherwise config nav_only."""
+def resolve_nav_only(args, config_data, device=None):
+    """
+    Return CLI --nav-only/--no-nav-only override if supplied, otherwise the device profile's
+    nav_only (Jetson: vision mode), otherwise config nav_only.
+    """
     cli_val = getattr(args, "nav_only", None) if args is not None else None
     if cli_val is not None:
         return bool(cli_val)
+    if device and device.get("nav_only") is not None:
+        return bool(device["nav_only"])
     return get_nav_only(config_data)
 
 
@@ -1927,9 +1932,9 @@ def main():
     campus_files = resolve_active_campus(args, APP_CONFIG)
     no_camera = bool(getattr(args, "no_camera", False))
     show_window = False if no_camera else resolve_show_window(args, APP_CONFIG)
-    active_nav_only = resolve_nav_only(args, APP_CONFIG)
-    use_cuda_half = torch.cuda.is_available()
     device = resolve_device_settings(APP_CONFIG, force_jetson=getattr(args, "jetson", None))
+    active_nav_only = resolve_nav_only(args, APP_CONFIG, device=device)
+    use_cuda_half = torch.cuda.is_available()
     yolo_imgsz = int(device["yolo_imgsz"])
     depth_every = max(1, int(device["depth_every_n_frames"]))
     print(f"[Campus] Active campus: {campus_files['display_name']} ({campus_files['key']})")

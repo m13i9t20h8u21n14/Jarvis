@@ -444,6 +444,7 @@ DEFAULT_DEVICE_SETTINGS = {
     "depth_enabled": True,
     "depth_every_n_frames": 2,
     "whisper_enabled": True,
+    "nav_only": None,  # None = use config.json "nav_only" (laptop behaviour unchanged)
 }
 
 # Jetson Nano (4 GB, shared CPU/GPU memory): TensorRT engines, lighter depth, Vosk instead of Whisper.
@@ -455,6 +456,7 @@ DEFAULT_JETSON_SETTINGS = {
     "depth_enabled": True,
     "depth_every_n_frames": 4,
     "whisper_enabled": False,
+    "nav_only": False,  # Jetson starts in vision mode: obstacle alerts + Gemini descriptions
 }
 
 
@@ -492,7 +494,7 @@ def resolve_device_settings(config_data=None, force_jetson=None, path=None):
                         settings[key] = max(1, int(overrides[key]))
                     except (TypeError, ValueError):
                         pass
-            for key in ("prefer_tensorrt", "depth_enabled", "whisper_enabled"):
+            for key in ("prefer_tensorrt", "depth_enabled", "whisper_enabled", "nav_only"):
                 if key in overrides:
                     settings[key] = bool(overrides[key])
     return settings
