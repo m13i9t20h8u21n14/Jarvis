@@ -269,3 +269,16 @@ def test_jetson_starts_in_vision_mode_laptop_unchanged():
     assert assistant.resolve_nav_only(argparse.Namespace(nav_only=True), {}, device=jetson) is True
     override = resolve_device_settings({"jetson": {"nav_only": True}}, force_jetson=True)
     assert override["nav_only"] is True
+
+
+def test_numpy_bool_alias_for_tensorrt():
+    import types
+
+    assistant = _assistant()
+    assert hasattr(assistant.np, "bool")  # TensorRT 8.2 calls np.bool when loading .engine files
+    # Same logic on a numpy 1.24-like module that lacks the alias (as in the Jetson container)
+    fake_np = types.SimpleNamespace()
+    src = (PROJECT_ROOT / "assistant.py").read_text(encoding="utf-8")
+    shim = src[src.index('if not hasattr(np, "bool"):'):].split("\n\n", 1)[0]
+    exec(shim, {"np": fake_np})
+    assert fake_np.bool is bool

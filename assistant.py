@@ -62,6 +62,11 @@ from gtts import gTTS
 import pygame
 import uuid
 import numpy as np
+
+# TensorRT 8.2 (Jetson Nano, JetPack 4) still uses np.bool, which numpy >= 1.24 removed.
+# Restore the old alias so YOLO .engine files load; harmless on the laptop.
+if not hasattr(np, "bool"):
+    np.bool = bool
 import re
 import json
 
