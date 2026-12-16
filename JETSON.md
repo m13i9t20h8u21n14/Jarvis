@@ -71,6 +71,9 @@ automatically. Re-run it if you change `yolo_imgsz`.
   `while true; do adb reverse tcp:8081 tcp:8081; sleep 5; done`
   Traccar URL stays `http://127.0.0.1:8081`.
   **GPS over Wi-Fi instead:** Traccar URL `http://<jetson-wifi-ip>:8081`.
+- **Microphone = the phone (no USB mic needed):** in IP Webcam turn on audio
+  (Settings -> Audio mode -> Enabled), then start Jarvis with `--mic phone`. Jarvis listens to
+  the phone's mic over Wi-Fi (`http://PHONE-IP:8080/audio.wav`). Test that URL in a browser first.
 - **Sound:** plug a USB headset into the Jetson. Check inside the container with `arecord -l` and
   `aplay -l`. Pick the mic with `--mic <number or name>`.
 

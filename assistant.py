@@ -92,7 +92,7 @@ def parse_args(argv=None):
     parser.add_argument("--show", dest="show", action="store_true", default=None, help="Display annotated Jarvis View window (default)")
     parser.add_argument("--no-show", "--headless", dest="show", action="store_false", help="Disable Jarvis View display window for headless low-latency mode")
     parser.add_argument("--camera", type=str, default=None, help="Camera stream URL (overrides config.json camera_url)")
-    parser.add_argument("--mic", type=str, default=None, help="Microphone device index or name substring (overrides config.json microphone)")
+    parser.add_argument("--mic", type=str, default=None, help="Microphone device index or name substring, 'phone' for the phone's mic via IP Webcam, or an audio URL (overrides config.json microphone)")
     parser.add_argument("--wake-engine", type=str, default=None, help="Wake engine: 'vosk' (default), 'porcupine', 'oww', or 'whisper'")
     parser.add_argument("--wake-phrase", type=str, default=None, help="Bundled openWakeWord fallback phrase/model (hey_jarvis, alexa, hey_mycroft)")
     parser.add_argument("--wake-model", type=str, default=None, help="Custom openWakeWord .onnx/.tflite model path (overrides config.json wake_model_path)")
@@ -119,6 +119,27 @@ def resolve_nav_only(args, config_data):
     if cli_val is not None:
         return bool(cli_val)
     return get_nav_only(config_data)
+
+
+def phone_audio_url(camera_url):
+    """IP Webcam microphone URL from the camera URL: http://PHONE:8080/video -> http://PHONE:8080/audio.wav"""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(str(camera_url or "").strip())
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    return f"{parts.scheme}://{parts.netloc}/audio.wav"
+
+
+def resolve_phone_microphone(mic, camera_url):
+    """Turn --mic phone into the phone's audio stream URL (other values are returned unchanged)."""
+    if isinstance(mic, str) and mic.strip().lower() == "phone":
+        url = phone_audio_url(camera_url)
+        if url is None:
+            print("[Voice] --mic phone needs the phone camera URL (--camera http://PHONE-IP:8080/video).")
+            return "auto"
+        return url
+    return mic
 
 
 def resolve_microphone(args, config_data):
@@ -2057,7 +2078,7 @@ def main():
         wake_model_path=wake_model_cfg,
         fallback_to_bundled=get_wake_fallback_enabled(APP_CONFIG),
         wake_threshold=get_wake_threshold(APP_CONFIG),
-        microphone=resolve_microphone(args, APP_CONFIG),
+        microphone=resolve_phone_microphone(resolve_microphone(args, APP_CONFIG), camera_url),
         vad_min_rms=get_vad_min_rms(APP_CONFIG),
         debug_wake=getattr(args, "debug_wake", False),
         command_grammar=nav_command_grammar if (active_nav_only or not device["whisper_enabled"]) else None,

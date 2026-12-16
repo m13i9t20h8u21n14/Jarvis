@@ -493,6 +493,160 @@ def list_input_devices():
     return inputs
 
 
+# ---------------------------------------------------------------------------
+# Phone microphone over Wi-Fi (IP Webcam /audio.wav) - for boards with no mic (Jetson Nano)
+# ---------------------------------------------------------------------------
+
+def is_url_microphone(mic):
+    """True when the microphone setting is a network audio stream URL."""
+    return isinstance(mic, str) and mic.strip().lower().startswith(("http://", "https://"))
+
+
+def _read_exact(read_fn, n):
+    buf = b""
+    while len(buf) < n:
+        part = read_fn(n - len(buf))
+        if not part:
+            raise EOFError("audio stream ended while reading the WAV header")
+        buf += part
+    return buf
+
+
+def parse_wav_stream_header(read_fn):
+    """
+    Read a (streaming) WAV header from read_fn and stop right at the PCM data.
+    Returns (samplerate, channels, bits_per_sample).
+    """
+    riff = _read_exact(read_fn, 12)
+    if riff[:4] != b"RIFF" or riff[8:12] != b"WAVE":
+        raise ValueError("phone audio is not a WAV stream (enable audio in IP Webcam)")
+    fmt = None
+    for _ in range(32):
+        head = _read_exact(read_fn, 8)
+        chunk_id, size = head[:4], int.from_bytes(head[4:8], "little")
+        if chunk_id == b"fmt ":
+            body = _read_exact(read_fn, size)
+            audio_format = int.from_bytes(body[0:2], "little")
+            channels = int.from_bytes(body[2:4], "little")
+            samplerate = int.from_bytes(body[4:8], "little")
+            bits = int.from_bytes(body[14:16], "little")
+            if audio_format not in (1, 0xFFFE):
+                raise ValueError(f"phone audio format {audio_format} is not PCM")
+            fmt = (samplerate, channels, bits)
+            if size % 2:
+                _read_exact(read_fn, 1)
+        elif chunk_id == b"data":
+            if fmt is None:
+                raise ValueError("WAV stream has no format chunk")
+            return fmt
+        else:
+            _read_exact(read_fn, size + (size % 2))
+    raise ValueError("WAV stream header too long")
+
+
+class LinearResampler:
+    """Streaming linear-interpolation resampler (float32 mono), good enough for speech."""
+
+    def __init__(self, src_rate, dst_rate):
+        self.src_rate = float(src_rate)
+        self.dst_rate = float(dst_rate)
+        self.step = self.src_rate / self.dst_rate
+        self._buf = np.empty(0, dtype=np.float32)
+        self._t = 0.0
+
+    def process(self, samples):
+        samples = np.asarray(samples, dtype=np.float32)
+        if self.src_rate == self.dst_rate:
+            return samples
+        buf = np.concatenate((self._buf, samples)) if self._buf.size else samples
+        if buf.size < 2:
+            self._buf = buf
+            return np.empty(0, dtype=np.float32)
+        last = buf.size - 1
+        if self._t > last:
+            self._buf = buf
+            return np.empty(0, dtype=np.float32)
+        n = int(math.floor((last - self._t) / self.step)) + 1
+        positions = self._t + np.arange(n) * self.step
+        out = np.interp(positions, np.arange(buf.size), buf).astype(np.float32)
+        self._t += n * self.step
+        keep_from = min(int(math.floor(self._t)), last)
+        self._buf = buf[keep_from:]
+        self._t -= keep_from
+        return out
+
+
+class HttpWavInputStream:
+    """
+    Minimal stand-in for sounddevice.InputStream that reads a phone's microphone over HTTP
+    (IP Webcam: http://PHONE:8080/audio.wav). Calls callback(indata[N,1], N, None, None) with
+    float32 mono audio at `samplerate`. If the stream breaks, `failed` holds the error.
+    """
+
+    def __init__(self, url, samplerate, blocksize, callback, timeout=5.0, urlopen=None, read_size=2048):
+        self.url = url
+        self.samplerate = float(samplerate)
+        self.blocksize = int(blocksize)
+        self.channels = 1
+        self.dtype = "float32"
+        self.failed = None
+        self.source_samplerate = None
+        self._callback = callback
+        self._timeout = float(timeout)
+        self._urlopen = urlopen or urllib.request.urlopen
+        self._read_size = int(read_size)
+        self._stop = threading.Event()
+        self._resp = None
+        self._thread = None
+
+    def __enter__(self):
+        self._resp = self._urlopen(self.url, timeout=self._timeout)
+        sr, ch, bits = parse_wav_stream_header(self._resp.read)
+        if bits != 16:
+            raise ValueError(f"phone audio has {bits}-bit samples; expected 16-bit PCM")
+        self.source_samplerate = sr
+        self._source_channels = max(1, ch)
+        self._resampler = LinearResampler(sr, self.samplerate)
+        print(f"[Voice] Phone microphone connected: {self.url} ({sr} Hz, {ch} ch -> {self.samplerate:.0f} Hz)")
+        self._thread = threading.Thread(target=self._run, name="phone-mic", daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        frame_bytes = 2 * self._source_channels
+        leftover = b""
+        try:
+            while not self._stop.is_set():
+                data = self._resp.read(self._read_size)
+                if not data:
+                    raise EOFError("phone audio stream ended")
+                data = leftover + data
+                usable = len(data) - (len(data) % frame_bytes)
+                leftover = data[usable:]
+                if usable == 0:
+                    continue
+                pcm = np.frombuffer(data[:usable], dtype="<i2").astype(np.float32) / 32768.0
+                if self._source_channels > 1:
+                    pcm = pcm.reshape(-1, self._source_channels).mean(axis=1)
+                out = self._resampler.process(pcm)
+                if out.size:
+                    self._callback(out.reshape(-1, 1), int(out.size), None, None)
+        except Exception as exc:
+            if not self._stop.is_set():
+                self.failed = exc
+
+    def __exit__(self, exc_type, exc, tb):
+        self._stop.set()
+        try:
+            if self._resp is not None:
+                self._resp.close()
+        except Exception:
+            pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        return False
+
+
 def can_open_input_device(device_index, samplerate=16000, blocksize=1280, channels=1, dtype="float32"):
     """Probe whether an input device index opens cleanly with the target stream settings."""
     if not SD_AVAILABLE or sd is None:
@@ -1124,7 +1278,7 @@ class VoiceEngine:
         )
 
     def setup(self):
-        if not SD_AVAILABLE:
+        if not SD_AVAILABLE and not is_url_microphone(self.microphone):
             return False
 
         if self.wake_engine == "oww":
@@ -1676,6 +1830,19 @@ class VoiceEngine:
                 return True, transcript
         return False, transcript
 
+    def _open_input_stream(self, dev, callback):
+        """Phone microphone over Wi-Fi, or a local sound card through sounddevice."""
+        if dev.get("index") == "phone":
+            return HttpWavInputStream(dev["name"], self.samplerate, self.blocksize, callback)
+        return sd.InputStream(
+            samplerate=self.samplerate,
+            blocksize=self.blocksize,
+            device=dev["index"],
+            dtype="float32",
+            channels=1,
+            callback=callback,
+        )
+
     def start_listening_for_wakeword(self, callback):
         if not self.setup():
             return False
@@ -1685,12 +1852,15 @@ class VoiceEngine:
         def listen_thread():
             last_error_spoken = 0.0
             while self.running:
-                dev, _used_fallback, errors = select_input_device(
-                    preferred=self.microphone,
-                    samplerate=self.samplerate,
-                    blocksize=self.blocksize,
-                    verbose=True,
-                )
+                if is_url_microphone(self.microphone):
+                    dev, errors = {"index": "phone", "name": str(self.microphone).strip()}, []
+                else:
+                    dev, _used_fallback, errors = select_input_device(
+                        preferred=self.microphone,
+                        samplerate=self.samplerate,
+                        blocksize=self.blocksize,
+                        verbose=True,
+                    )
                 if dev is None:
                     err_summary = "; ".join(f"[{idx}] {name}: {e}" for idx, name, e in errors) or "No input devices"
                     print(f"[Voice Error] Microphone not available: {err_summary}")
@@ -1725,14 +1895,7 @@ class VoiceEngine:
                         pending_samples = pending_samples[self.blocksize :]
 
                 try:
-                    with sd.InputStream(
-                        samplerate=self.samplerate,
-                        blocksize=self.blocksize,
-                        device=dev["index"],
-                        dtype="float32",
-                        channels=1,
-                        callback=audio_callback,
-                    ) as stream:
+                    with self._open_input_stream(dev, audio_callback) as stream:
                         engine_label = {
                             "vosk": "Vosk",
                             "porcupine": "Porcupine",
@@ -1807,6 +1970,8 @@ class VoiceEngine:
                                 speech_end_time = None
                                 continue
 
+                            if getattr(stream, "failed", None) is not None:
+                                raise RuntimeError(f"phone microphone stopped: {stream.failed}")
                             try:
                                 chunk = self._raw_q.get(timeout=0.2)
                             except queue.Empty:
