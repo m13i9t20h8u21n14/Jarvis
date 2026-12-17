@@ -427,13 +427,17 @@ _MISSING_FIX_LOG = {"t": 0.0}
 
 
 def _explain_missing_fix(filename, max_age):
-    """Print (at most every 5 s) WHY no usable fix exists, e.g. a Traccar backlog of old fixes."""
+    """Print WHY no usable fix exists (checked at most every 5 s), e.g. a Traccar backlog of old fixes.
+    "No fix received at all" (normal in vision mode without Traccar) is printed once a minute."""
     now = time.time()
     if now - _MISSING_FIX_LOG["t"] < 5.0:
         return
     _MISSING_FIX_LOG["t"] = now
     raw = get_current_location(filename=filename, max_age=None)
     if raw is None:
+        if now - _MISSING_FIX_LOG.get("none_t", 0.0) < 60.0:
+            return
+        _MISSING_FIX_LOG["none_t"] = now
         print("[GPS Reject] no GPS fix received yet (is the bridge running and Traccar ON?)")
     elif max_age is not None and raw.age > float(max_age):
         print(describe_stale_fix(raw.fix, raw.age, max_age, now=now))

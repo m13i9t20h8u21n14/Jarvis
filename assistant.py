@@ -1499,7 +1499,11 @@ is_speaking = False
 question_queue = queue.Queue()
 
 class CameraFeed:
-    def __init__(self, url, width=640, height=480):
+    def __init__(self, url, width=640, height=480, reconnect_after_s=3.0):
+        self.url = url
+        self.reconnect_after_s = float(reconnect_after_s)
+        self.lost_since = None
+        self.last_reconnect = 0.0
         self.cap = cv2.VideoCapture(url)
         self.target_width = width
         self.target_height = height
@@ -1541,7 +1545,32 @@ class CameraFeed:
             else:
                 with self.cond:
                     self.ret = False
+                if self.lost_since is None:
+                    self.lost_since = time.monotonic()
+                elif time.monotonic() - self.lost_since >= self.reconnect_after_s:
+                    self._reconnect()
                 time.sleep(0.005)
+                continue
+            self.lost_since = None
+
+    def _reconnect(self):
+        """The phone stream stopped (app closed or backgrounded): reopen it every few seconds."""
+        now = time.monotonic()
+        if now - self.last_reconnect < self.reconnect_after_s:
+            time.sleep(0.2)
+            return
+        self.last_reconnect = now
+        print(f"[Camera] Stream lost; reconnecting to {self.url} ...")
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+        cap = cv2.VideoCapture(self.url)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            print("[Camera] Reconnected.")
+            self.lost_since = None
+        self.cap = cap
                 
     def read(self, timeout=0.5):
         with self.cond:
@@ -2074,6 +2103,7 @@ def main():
     nav_command_grammar, nav_whisper_prompt = build_nav_command_grammar(
         campus_files["destinations_file"],
         campus_name=campus_files["display_name"],
+        include_vision=not active_nav_only,
     )
     voice_engine = VoiceEngine(
         wake_engine=wake_engine_cfg,
@@ -2389,7 +2419,10 @@ def main():
                     continue
 
                 if frame is None:
-                    speak("Camera is disabled in no-camera mode.", allow_network=False)
+                    if no_camera:
+                        speak("Camera is disabled in no-camera mode.", allow_network=False)
+                    else:
+                        speak("I cannot see the camera right now. Keep the phone camera app open.", allow_network=False)
                     continue
 
                 # Save current frame

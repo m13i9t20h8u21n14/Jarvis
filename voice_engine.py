@@ -144,10 +144,29 @@ def is_whisper_hallucination(text):
     return False
 
 
-def build_nav_command_grammar(destinations_path="destinations.json", campus_name="Siddaganga Mutt"):
+VISION_COMMANDS = (
+    "what is in front of me",
+    "what is in front",
+    "what do you see",
+    "describe",
+    "describe what you see",
+    "describe the scene",
+    "read this",
+    "read the text",
+    "is the path clear",
+    "is anyone in front of me",
+    "how many people",
+    "what color is this",
+    "what is this",
+)
+
+
+def build_nav_command_grammar(destinations_path="destinations.json", campus_name="Siddaganga Mutt", include_vision=False):
     """
     Build (command_grammar_list, whisper_initial_prompt) from destinations JSON for
     Vosk fixed-grammar command recognition + campus-biased Whisper prompt.
+    include_vision adds camera questions ("what is in front of me", "describe") for vision mode
+    when Whisper is off (Jetson), so Vosk recognises them instead of guessing free speech.
     """
     base_cmds = [
         "where am i",
@@ -167,6 +186,8 @@ def build_nav_command_grammar(destinations_path="destinations.json", campus_name
         "atavi",
     ]
     phrases = list(base_cmds)
+    if include_vision:
+        phrases.extend(VISION_COMMANDS)
     prompt_names = []
 
     resolved_path = destinations_path
